@@ -1,0 +1,7 @@
+# From Discussion #4 by MetalMusings (https://github.com/MetalMusings/ecat-devices-test/discussions/4). CC0 1.0 (https://creativecommons.org/publicdomain/zero/1.0/)
+format: 1
+name: ECT60V202(COE)
+match:
+  vendor: '0x00000A88'
+  product: '0x0A880002'
+notes: This test notes.

@@ -40,6 +40,20 @@
    "url": "https://github.com/MetalMusings/ecat-devices-test/discussions/3",
    "vendor": "0x00000A88",
    "words": ""
+  },
+  {
+   "author": "MetalMusings",
+   "created": "2026-11-28T15:05:02Z",
+   "discussion": 4,
+   "facts": 1,
+   "name": "ECT60V202(COE)",
+   "path": "devices/00000a88-0a880002/4.yaml",
+   "product": "0x0A880002",
+   "reports": [],
+   "upvotes": 1,
+   "url": "https://github.com/MetalMusings/ecat-devices-test/discussions/4",
+   "vendor": "0x00000A88",
+   "words": ""
   }
  ],
  "format": 1
