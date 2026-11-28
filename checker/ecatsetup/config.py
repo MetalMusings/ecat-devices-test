@@ -7,6 +7,7 @@ that the setup program writes; numbers that are EtherCAT identifiers
 read as they do in vendor documentation.
 """
 
+import copy
 import ipaddress
 import json
 import re
@@ -104,6 +105,49 @@ def longer_timeouts(esi_timeouts):
 
 # the cia402 modes' numbers in 0x6060
 MODE_NUMBERS = pdoreq.MODE_NUMBERS
+
+
+TOOL_TO_COE = {"uint32": "UDINT", "uint16": "UINT", "uint8": "USINT", "int32": "DINT",
+               "int16": "INT", "int8": "SINT"}
+
+
+def velocity_limits_missing(slave, has_object):
+    """The maximum velocity a drive in PP or PV must have as a setting, where the drive has
+    the object and the settings lack it: [(axis, index, subindex, CoE type)]. The object is
+    0x607F (each axis's), where the drive has it.
+    has_object(index, subindex): whether the drive's dictionary has it."""
+    c = slave.get("cia402") or {}
+    if slave.get("profile") != "cia402" or not {"pp", "pv"} & set([c.get("mode")] + list(c.get("modes") or [])):
+        return []
+    have = set()
+    for st in slave.get("settings") or []:
+        try:
+            have.add(parse_obj(st.get("object")))
+        except (ValueError, TypeError):
+            pass
+    out = []
+    for a in range(len(c.get("axes") or []) or 1):
+        index, sub, t = 0x607F + a * AXIS_OFFSET, 0, "uint32"
+        if (index, sub) not in have and has_object(index, sub):
+            out.append((a, index, sub, TOOL_TO_COE.get(t, t.upper())))
+    return out
+
+
+def travel_limits_missing(slave):
+    """The software position limits a drive in PP must have as settings (config.check
+    refuses the file without them): [(axis, 0x607D (+ axis offset), 1 or 2, "DINT")] of
+    those the settings lack."""
+    c = slave.get("cia402") or {}
+    if slave.get("profile") != "cia402" or "pp" not in [c.get("mode")] + list(c.get("modes") or []):
+        return []
+    have = set()
+    for st in slave.get("settings") or []:
+        try:
+            have.add(parse_obj(st.get("object")))
+        except (ValueError, TypeError):
+            pass
+    return [(a, 0x607D + a * AXIS_OFFSET, sub, "DINT") for a in range(len(c.get("axes") or []) or 1)
+            for sub in (1, 2) if (0x607D + a * AXIS_OFFSET, sub) not in have]
 
 
 def mode_setting(slave, axis=0):
@@ -230,6 +274,42 @@ def _entry(e):
         if getattr(e, "raw", False):
             d["raw"] = True
     return d
+
+
+# what the user chose for an entry's pin(s): kept when the slave is proposed again
+PIN_CHOICE = ("pin", "split", "invert", "hal-type", "scale", "offset", "extend", "raw")
+
+
+def keep_pins(old, new):
+    """Put the pin choices of a slave's old entry (its names, bit pins, inverts,
+    types and scales) into the new proposal's entries of the same object and
+    direction, where the new one gives a pin too (not one the profile owns, not a
+    gap). A bit list that no longer fits the entry's bits is not kept. Returns the
+    objects whose choice was kept."""
+    def entries(slave):
+        out = {}
+        for kind in ("inputs", "outputs"):
+            for pdo in ((slave or {}).get("process-data") or {}).get(kind) or []:
+                for e in pdo.get("entries") or []:
+                    if e.get("object"):
+                        out.setdefault((kind, str(e["object"]).upper()), e)
+        return out
+    was = entries(old)
+    kept = []
+    for key, e in entries(new).items():
+        o = was.get(key)
+        if o is None or e.get("use") or o.get("use") or not (o.get("pin") or o.get("split")):
+            continue
+        if o.get("split") and len(o["split"]) > (e.get("bits") or 0):
+            continue
+        choice = {k: copy.deepcopy(o[k]) for k in PIN_CHOICE if k in o}
+        if choice == {k: e[k] for k in PIN_CHOICE if k in e}:
+            continue
+        for k in PIN_CHOICE:
+            e.pop(k, None)
+        e.update(choice)
+        kept.append(key[1])
+    return kept
 
 
 def slave_from_proposal(p, name=None):
@@ -1060,10 +1140,6 @@ def check(cfg, series=None):
                         err("%s: setting %s: the baud rate, data frame and send continuous of serial "
                             "channel %s are its baud, frame and send-continuous"
                             % (where, st.get("object"), cname))
-                why = quirks.command(s, parse_obj(st.get("object"))[0])
-                if why:
-                    err("%s: setting %s is a command, not a setting: %s"
-                        % (where, st.get("object"), why))
             except ValueError as x:
                 err("%s: setting: %s" % (where, x))
             if "value" in st:

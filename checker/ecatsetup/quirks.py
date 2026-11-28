@@ -13,19 +13,22 @@ so that the written files stay complete and predictable.
 
 import glob
 import os
+import re
 
 import yaml
 
 from . import config
 
 SHIPPED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "devices")
-KEYS = {"name", "match", "commands", "limits", "pins", "settings", "hal", "lcec", "homing",
-        "tuning", "measure", "format", "sources"}
+# what a quirk file holds (decided 2026-11-28): a device's notes as text, and the pins,
+# settings and HAL lines a proposal takes. The facts that were keys of their own until
+# then (commands, limits, homing, tuning, measure, position, errors) are notes now, and
+# lcec's translations are in ecatsetup/lcec: a file that has them is read without them.
+KEYS = {"name", "match", "notes", "pins", "settings", "hal", "format", "sources"}
+RETIRED = {"commands", "limits", "homing", "tuning", "measure", "position", "errors", "lcec"}
 # the newest file format this program reads (devicedata.FORMAT); a file of a newer
 # format may hold keys this one does not know: they are skipped, not refused
 FORMAT = 1
-# what a tuning entry is about (response.KINDS)
-TUNING_KINDS = {"command-filter", "position-loop", "feedforward", "torque", "gain-high", "other"}
 
 
 def user_dir():
@@ -55,7 +58,7 @@ def parse(data, path="<quirk>"):
     """Check a quirk file's content; returns it with objects parsed."""
     if not isinstance(data, dict):
         raise QuirkError("not a YAML mapping")
-    unknown = set(data) - KEYS
+    unknown = set(data) - KEYS - RETIRED
     fmt = data.get("format")
     newer = isinstance(fmt, int) and fmt > FORMAT
     if unknown and not newer:
@@ -64,6 +67,12 @@ def parse(data, path="<quirk>"):
         raise QuirkError("sources: a mapping of facts to where they come from")
     q = {"name": str(data.get("name") or os.path.basename(path)), "path": path, "raw": data,
          "sources": dict(data.get("sources") or {})}
+    notes = data.get("notes")
+    if notes is not None and not isinstance(notes, str):
+        raise QuirkError("notes: a text")
+    # what is worth knowing about the device, as text (decided 2026-11-28): one note per
+    # file, the program's and the user's apart (load)
+    q["notes"] = [(path, notes.strip())] if notes and notes.strip() else []
     m = data.get("match")
     if m is not None:
         if not isinstance(m, dict) or "vendor" not in m or "product" not in m:
@@ -75,29 +84,6 @@ def parse(data, path="<quirk>"):
         vendor = _hex(m["vendor"], "vendor")
         q["matches"] = [(vendor, _hex(p, "product")) for p in products]
         q["match"] = q["matches"][0]
-    q["commands"], q["command-runs"] = {}, {}
-    for k, v in (data.get("commands") or {}).items():
-        index, sub = _obj(k)
-        if isinstance(v, dict):
-            # note, and optionally what "Run command" writes: value, type, confirm
-            if "note" not in v:
-                raise QuirkError("commands.%s needs a note" % k)
-            q["commands"][index] = str(v["note"])
-            q["command-runs"][(index, sub or 0)] = {
-                "value": v.get("value"), "type": v.get("type"),
-                "confirm": str(v["confirm"]) if v.get("confirm") else None}
-        else:
-            q["commands"][index] = str(v)
-    limits = {}
-    for k, v in (data.get("limits") or {}).items():
-        if isinstance(v, str):
-            limits[k] = v
-        elif isinstance(v, dict) and "object" in v and "type" in v:
-            index, sub = _obj(v["object"])
-            limits[k] = (index, sub or 0, str(v["type"]))
-        else:
-            raise QuirkError("limits.%s needs object and type, or a text" % k)
-    q["limits"] = limits
     pins = {}
     for k, v in (data.get("pins") or {}).items():
         index, sub = _obj(k)
@@ -130,142 +116,29 @@ def parse(data, path="<quirk>"):
                              for k, v in (hal.get("load") or {}).items()},
                     "addf": [str(x) for x in hal.get("addf") or []],
                     "lines": [str(x) for x in hal.get("lines") or []]}
-    homing = data.get("homing")
-    if homing is not None:
-        q["homing"] = _homing(homing)
-    tuning = []
-    for k, v in (data.get("tuning") or {}).items():
-        index, sub = _obj(k)
-        if not isinstance(v, dict) or v.get("kind") not in TUNING_KINDS or "type" not in v:
-            raise QuirkError("tuning.%s needs a kind (%s) and a type"
-                             % (k, ", ".join(sorted(TUNING_KINDS))))
-        t = {"index": index, "subindex": sub or 0, "kind": v["kind"], "type": str(v["type"])}
-        for key in ("unit", "note", "tried"):
-            if v.get(key) is not None:
-                t[key] = str(v[key])
-        for key in ("min", "max", "factory"):
-            if v.get(key) is not None:
-                t[key] = int(v[key])
-        when = v.get("when")
-        if when is not None:
-            if not isinstance(when, dict) or "object" not in when or "values" not in when:
-                raise QuirkError("tuning.%s: when needs object and values" % k)
-            wi, ws = _obj(when["object"])
-            t["when"] = (wi, ws or 0, [int(x) for x in when["values"]], str(when.get("type", "uint16")))
-        tuning.append(t)
-    q["tuning"] = tuning
-    measure = data.get("measure") or {}
-    if not isinstance(measure, dict):
-        raise QuirkError("measure needs a mapping (ignore: {object: why})")
-    q["measure-ignore"] = {_obj(k)[0]: str(v) for k, v in (measure.get("ignore") or {}).items()}
-    lcec = data.get("lcec") or {}
-    q["lcec"] = {"types": [str(t) for t in lcec.get("types") or []],
-                 "sdo": {}, "modparams": {}, "settings": []}
-    for k, v in (lcec.get("sdo") or {}).items():
-        index, sub = _obj(k)
-        q["lcec"]["sdo"][(index, sub or 0)] = (v.get("replace"), str(v.get("note", "")))
-    for k, v in (lcec.get("modparams") or {}).items():
-        index, sub = _obj(v.get("object"))
-        q["lcec"]["modparams"][k] = (index, sub or 0, str(v.get("type")), v.get("convert"),
-                                     v.get("values"))
-    for v in lcec.get("settings") or []:
-        index, sub = _obj(v.get("object"))
-        q["lcec"]["settings"].append((index, sub or 0, str(v.get("type")), int(v.get("value")),
-                                      str(v.get("note", ""))))
     return q
-
-
-def _homing(data):
-    """homing: methods (numbers), describe (text, needs, moves per method),
-    extras (settings per method), enable-again (methods after which the
-    drive follows its target only once enabled again)."""
-    if not isinstance(data, dict) or set(data) - {"methods", "describe", "extras", "enable-again",
-                                                  "input-bits", "inputs"}:
-        raise QuirkError("homing takes methods, describe, extras, enable-again, input-bits and inputs")
-    out = {"methods": [], "describe": {}, "extras": {}, "enable-again": [], "input-bits": {}}
-    if data.get("inputs") is not None:
-        out["inputs"] = _inputs(data["inputs"])
-    bits = data.get("input-bits") or {}
-    if not isinstance(bits, dict):
-        raise QuirkError("homing.input-bits: input names and their bits in 0x60FD, such as IN5: 20")
-    for name, bit in bits.items():
-        out["input-bits"][str(name)] = int(bit)
-    for n in data.get("methods") or []:
-        out["methods"].append(int(n))
-    for n in data.get("enable-again") or []:
-        out["enable-again"].append(int(n))
-    for n, v in (data.get("describe") or {}).items():
-        if not isinstance(v, dict):
-            raise QuirkError("homing.describe.%s needs text (and needs, moves)" % n)
-        out["describe"][int(n)] = dict(v)
-    for n, items in (data.get("extras") or {}).items():
-        lst = []
-        for v in items or []:
-            if not isinstance(v, dict) or "object" not in v or "type" not in v or "value" not in v:
-                raise QuirkError("homing.extras.%s: settings need object, type and value" % n)
-            index, sub = _obj(v["object"])
-            st = {"object": "0x%04X:%02X" % (index, sub or 0), "type": str(v["type"]),
-                  "value": v["value"]}
-            if v.get("name"):
-                st["name"] = str(v["name"])
-            lst.append(st)
-        out["extras"][int(n)] = lst
-    return out
-
-
-def _inputs(data):
-    """homing: inputs: how the drive's inputs get their function (home switch,
-    limits) and polarity; see docs/reference.md "Homing (quirk files)"."""
-    def fail(why):
-        raise QuirkError("homing.inputs: " + why)
-    if not isinstance(data, dict) or set(data) - {"function", "polarity"} or "function" not in data:
-        fail("takes function (and polarity)")
-    f = data["function"]
-    if not isinstance(f, dict) or not isinstance(f.get("objects"), dict) or not isinstance(f.get("codes"), dict):
-        fail("function needs objects (input: object) and codes (home, positive, negative, none)")
-    if set(f["codes"]) - {"home", "positive", "negative", "none"} or "none" not in f["codes"]:
-        fail("function codes are home, positive, negative and none (none is needed)")
-    names = [str(n) for n in f["objects"]]
-    out = {"names": names, "function": {
-        "objects": {str(n): "0x%04X:%02X" % _sub(o) for n, o in f["objects"].items()},
-        "type": str(f.get("type", "UINT")),
-        "codes": {k: int(v) for k, v in f["codes"].items()},
-        "factory": {str(n): int(v) for n, v in (f.get("factory") or {}).items()}}}
-    p = data.get("polarity")
-    if p is not None:
-        if not isinstance(p, dict) or not isinstance(p.get("choices"), dict) or len(p["choices"]) != 2:
-            fail("polarity needs choices: two names and their values (bits)")
-        pol = {"type": str(p.get("type", "UINT")),
-               "choices": {str(k): int(v) for k, v in p["choices"].items()}}
-        if "object" in p and "bits" in p:
-            pol["object"] = "0x%04X:%02X" % _sub(p["object"])
-            pol["bits"] = {str(n): int(b) for n, b in p["bits"].items()}
-            if p.get("factory") is not None:
-                pol["factory"] = int(p["factory"])
-        elif "objects" in p:
-            pol["objects"] = {str(n): "0x%04X:%02X" % _sub(o) for n, o in p["objects"].items()}
-            pol["factory"] = {str(n): int(v) for n, v in (p.get("factory") or {}).items()}
-        else:
-            fail("polarity needs object and bits (one object, a bit per input) or objects (one per input)")
-        out["polarity"] = pol
-    return out
-
-
-def _sub(o):
-    index, sub = _obj(o)
-    return index, sub or 0
 
 
 _cache = None
 problems = []   # files that could not be read, as text
 
 
-def _read(d):
+# keys only the program's own files give (decided 2026-11-28): HAL lines are a recipe the
+# program carries and tests, as lcec's translations are; a user's file that has them is
+# read without them
+SHIPPED_ONLY = ("hal",)
+
+
+def _read(d, own=True):
     out = []
     for path in sorted(glob.glob(os.path.join(d, "*.yaml"))):
         try:
             with open(path) as f:
                 data = yaml.safe_load(f)
+            if not own and isinstance(data, dict) and set(SHIPPED_ONLY) & set(data):
+                problems.append("%s: %s left out: only the program's files give it"
+                                % (path, ", ".join(k for k in SHIPPED_ONLY if k in data)))
+                data = {k: v for k, v in data.items() if k not in SHIPPED_ONLY}
             out.append((parse(data, path), data))
         except (OSError, yaml.YAMLError, TypeError, ValueError, AttributeError) as e:
             problems.append("%s: %s" % (path, e))
@@ -282,14 +155,17 @@ def load(reload=False):
     del problems[:]
     shipped = _read(SHIPPED)
     out = []
-    for q, data in _read(user_dir()):
+    for q, data in _read(user_dir(), own=False):
         mine = set(q.get("matches", [q.get("match")]))
         under = next(((sq, sd) for sq, sd in shipped
                       if mine & set(sq.get("matches", [sq.get("match")]))), None)
         if under:
             try:
+                mine_notes = q["notes"]
                 q = parse(devicedata.merge(under[1], data), q["path"])
                 q["layers"] = [under[0]["path"]]
+                # both notes: the program's first, then the user's
+                q["notes"] = under[0]["notes"] + mine_notes
             except (TypeError, ValueError, AttributeError) as e:
                 problems.append("%s over %s: %s" % (q["path"], under[0]["path"], e))
         out.append(q)
@@ -315,32 +191,48 @@ def of(key):
     return next((q for q in load() if key in q.get("matches", [q.get("match")])), {}) if key else {}
 
 
-def command(slave, index):
-    """Why an object of this slave is a command, not a setting; or None."""
-    return of(slave).get("commands", {}).get(index)
+def notes(slave):
+    """[(path, text)]: the device's notes, the program's first, then the user's."""
+    return list(of(slave).get("notes") or [])
 
 
-def command_run(slave, index, subindex):
-    """What "Run command" writes for a quirk file's command: {"value", "type",
-    "confirm"} (each may be None), or None if the file does not say."""
-    return of(slave).get("command-runs", {}).get((index, subindex))
+# 0x2010, 0x2007:03, or a range of subindexes 0x2007:03-06
+_OBJECT = re.compile(r"\b0x([0-9A-Fa-f]{4})(?::([0-9A-Fa-f]{1,2})(?:-([0-9A-Fa-f]{1,2}))?)?\b")
+_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9(\"'])")
 
 
-def limits(slave):
-    """{limit: (index, subindex, tool type), or why the drive's object is
-    not used} for the drive test."""
-    return of(slave).get("limits", {})
+def sentences(text):
+    """The text's sentences, each on one line (a paragraph's line breaks joined)."""
+    out = []
+    for para in re.split(r"\n\s*\n", text or ""):
+        para = " ".join(para.split())
+        out += [x for x in _SENTENCE.split(para) if x]
+    return out
 
 
-def tuning(slave):
-    """[{"index", "subindex", "kind", "type", "unit", "min", "max", "factory",
-    "note", "tried", "when"}]: the drive's settings that tuning looks at."""
-    return of(slave).get("tuning", [])
+def object_notes(slave, index, subindex=None):
+    """The notes' sentences that name this object (0x2010, or 0x2010:01 for that
+    subindex only), in order; [] when none does."""
+    out = []
+    for _path, text in notes(slave):
+        for x in sentences(text):
+            for m in _OBJECT.finditer(x):
+                if int(m.group(1), 16) != index:
+                    continue
+                if m.group(2) is not None and subindex is not None:
+                    lo = int(m.group(2), 16)
+                    hi = int(m.group(3), 16) if m.group(3) else lo
+                    if not lo <= subindex <= hi:
+                        continue
+                out.append(x)
+                break
+    return out
 
 
-def measure_ignore(slave):
-    """{object index: why}: objects the response measurement does not record."""
-    return of(slave).get("measure-ignore", {})
+def object_tip(slave, index, subindex=None):
+    """A tooltip's text for an object named in the device's notes, or ""."""
+    found = object_notes(slave, index, subindex)
+    return ("From the notes on this device:\n" + "\n".join("- " + x for x in found)) if found else ""
 
 
 def pins(key):
@@ -353,56 +245,16 @@ def settings(key):
     return of(key).get("settings", [])
 
 
-def lcec_sdo(key):
-    """{(index, subindex): (replacement, note)} for an lcec sdoConfig."""
-    return of(key).get("lcec", {}).get("sdo", {})
+ZERO_AT_START = "cia402.zero-at-start"
 
 
-def for_lcec_type(lcec_type):
-    return next((q for q in load() if lcec_type in q["lcec"]["types"]), {})
-
-
-def _convert(conv, values, text):
-    if values:
-        v = int(float(text))
-        if v not in values:
-            raise ValueError("%s is not one of %s" % (text, ", ".join(str(k) for k in values)))
-        return int(values[v])
-    if conv == "milli":
-        return int(round(float(text) * 1000))
-    if conv == "flag":
-        return 1 if str(text).strip().lower() in ("1", "true", "yes", "on") else 0
-    if conv in (None, "int"):
-        return int(float(text))
-    raise ValueError("unknown conversion %r" % conv)
-
-
-def lcec_modparams(lcec_type, modparams):
-    """lcec modParams of a slave as settings: ([(index, subindex, type,
-    value, name)], notes)."""
-    q = for_lcec_type(lcec_type)
-    table = q.get("lcec", {}).get("modparams", {})
-    out, notes = [], []
-    for index, sub, dtype, value, why in q.get("lcec", {}).get("settings", []):
-        out.append((index, sub, dtype, value, None))
-        notes.append("0x%04X:%02X = %d added: %s" % (index, sub, value, why))
-    for name, text in modparams:
-        if name not in table:
-            notes.append("modParam %s=%s not imported%s" % (
-                name, text, "" if table else " (no quirk file translates lcec type %s)"
-                % lcec_type))
-            continue
-        index, sub, dtype, conv, values = table[name]
-        try:
-            value = _convert(conv, values, text)
-        except (TypeError, ValueError) as e:
-            notes.append("modParam %s=%s not imported: %s" % (name, text, e))
-            continue
-        out = [o for o in out if (o[0], o[1]) != (index, sub)]
-        out.append((index, sub, dtype, value, name))
-        notes.append("modParam %s=%s imported as setting 0x%04X:%02X = %d"
-                     % (name, text, index, sub, value))
-    return out, notes
+def lcec_replacement(lcec_type, index, subindex):
+    """What an lcec sdoConfig of this object becomes, from the lcec type's
+    translation (lcecmap): (what, why) with what ZERO_AT_START; None for an
+    ordinary setting. A command lcec wrote as a setting is not known here any
+    more: the device's notes say it (they show with the row on From lcec)."""
+    from . import lcecmap
+    return lcecmap.sdo(lcec_type).get((index, subindex)) or None
 
 
 def from_slave(slave):
@@ -457,7 +309,7 @@ def save(slave, path=None):
     except (OSError, yaml.YAMLError):
         old = None
     if isinstance(old, dict):
-        # what was remembered before (commands, inputs, sources) stays
+        # what was remembered before (commands, sources) stays
         data = devicedata.merge(old, data)
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w") as f:

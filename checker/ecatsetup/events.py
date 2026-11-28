@@ -59,6 +59,7 @@ MON_KINDS = {
 WC_STATES = {0: "zero", 1: "incomplete", 2: "complete"}
 GUARD_STATES = {0: "the servo thread runs the bus again", 1: "the servo thread stopped; "
                 "taking the slaves to PREOP", 2: "done"}
+WHY_FOLLOWING_ERROR = 13   # the workbench's own check (ferror-max)
 FAULT_REASONS = {
     1: "drive fault", 2: "no valid process data (working counter, or the slave not in OP)",
     3: "\"Operation enabled\" not reached in time", 4: "the drive left \"Operation enabled\"",
@@ -66,7 +67,8 @@ FAULT_REASONS = {
     7: "a command that is not a number (NaN, infinite) or a mode not in the file",
     8: "homing error", 9: "homing not done in time", 10: "PP move not done in time",
     11: "the master's DC sync check timed out",
-    12: "moved more than home-max-travel while homing"}
+    12: "moved more than home-max-travel while homing",
+    13: "following error above ferror-max (the workbench's check)"}
 
 
 class EventsError(Exception):

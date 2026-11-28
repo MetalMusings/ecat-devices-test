@@ -6,13 +6,14 @@ Report)."""
 
 import html
 import os
+import re
 import urllib.parse
 
 from PyQt5.QtCore import QTimer, Qt, QUrl
 from PyQt5.QtGui import QDesktopServices
-from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+from PyQt5.QtWidgets import (QApplication, QSplitter, QWidget, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                              QFormLayout, QHBoxLayout, QInputDialog, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
-                             QRadioButton, QScrollArea, QTextBrowser, QVBoxLayout)
+                             QGridLayout, QRadioButton, QScrollArea, QTextBrowser, QVBoxLayout)
 
 from . import devicedata, measured, quirks, settings, testmode, tool, tuning
 from .gui import TITLE, label
@@ -35,23 +36,27 @@ CARDS = {
                  lambda w: w.test_page.start_card, _BENCH),
     "sync": (lambda w: w.live_page, lambda w: w.live_page.sync, lambda w: w.live_page.source,
              "It shows on the Live tab while something runs: the workbench, or a watched LinuxCNC."),
-    "from-lcec": (lambda w: w.hal_page, lambda w: w.hal_page.lcec_card, None,
-                  "It shows when the INI file's configuration is an lcec one."),
+    # the bring-up card's rows (bringup.py)
+    "operation": (lambda w: w.bus_page, lambda w: w.slave_page.op_card, None, ""),
+    "source": (lambda w: w.bus_page, lambda w: w.slave_page.source, None, ""),
+    "workbench": (lambda w: w.test_page, lambda w: w.test_page.start_card, None, ""),
+    "diagnose": (lambda w: w.trouble_page, lambda w: w.trouble_page, None, ""),
 }
 CARD_NAMES = {"settings": "Settings", "process-data": "Process data", "homing": "Homing by the drive",
               "sdo": "SDO", "switches": "Switches", "move": "Move", "response": "Response",
-              "sync": "Synchronisation", "from-lcec": "From lcec"}
+              "sync": "Synchronisation", "operation": "Operation and sync",
+              "source": "Where the configuration comes from", "workbench": "Workbench",
+              "diagnose": "Diagnose"}
 UNKNOWNS_SETTING = "device-data-unknowns"
 NOTHING_TO_SHARE = (
-    "You have no facts of your own about %s yet: what came with the program is shared already.\n\n"
-    "Remember what you learn about the device where you learn it, then share it here:\n"
-    "- a setting: choose it on the Settings card, then Remember for the device type...\n"
-    "- a command: Run command... on the Workbench's SDO card, for an object not known as one\n"
-    "- which input is which: test a switch on the Switches card, then Name input bit...\n\n"
+    "You have nothing of your own about %s yet: what came with the program is shared already.\n\n"
+    "Write what you learn about the device under Your notes above (what its manual says that "
+    "matters: commands, inputs, homing, tuning objects, error codes), or remember a setting on "
+    "the Settings card (Remember for the device type...), then share it here.\n\n"
     "Your pin names and scales are never shared.")
 
 KINDS = [("tried", "Tried on this machine"), ("manual", "The device's manual"),
-         ("other", "Somewhere else")]
+         ("observed", "Seen by the program on this machine"), ("other", "Somewhere else")]
 URL_MAX = 7000      # longer prefilled links are cut by browsers: the post is copied instead
 
 
@@ -71,8 +76,10 @@ def device(win, position):
 class SourceDialog(QDialog):
     """Where a fact comes from (and, for a command, what it does)."""
 
-    def __init__(self, parent, what, value, revision, note=None):
+    def __init__(self, parent, what, value, revision, note=None, path=None, kind=None,
+                 note_label=None):
         super().__init__(parent)
+        fk = devicedata.kind(path) if path else None
         self.setWindowTitle("Remember for this device type - %s" % TITLE)
         self.revision = revision
         lay = QVBoxLayout(self)
@@ -84,15 +91,38 @@ class SourceDialog(QDialog):
         self.note = None
         if note is not None:
             self.note = QLineEdit(note)
-            self.note.setPlaceholderText("what it does, such as: sets the position to zero")
-            form.addRow("What it does:", self.note)
+            label_, hint = note_label or ("What it does:", "what it does, such as: sets the position to zero")
+            self.note.setPlaceholderText(hint)
+            form.addRow(label_, self.note)
         self.kind = QComboBox()
         for k, text in KINDS:
             self.kind.addItem(text, k)
+        if kind is not None and self.kind.findData(kind) >= 0:
+            self.kind.setCurrentIndex(self.kind.findData(kind))
         form.addRow("Where it comes from:", self.kind)
         self.ref = QLineEdit()
         self.ref.setPlaceholderText("the manual's name, version and section; or what you did")
         form.addRow("Reference:", self.ref)
+        # experience holds in the machine it comes from: say which (docs/development.md
+        # "Device facts: properties, advice, ..."); a list says whether it is all there is
+        self.context = None
+        if fk is not None and fk.sort == devicedata.EXPERIENCE:
+            self.context = QLineEdit()
+            self.context.setPlaceholderText("the machine: such as plasma cutter, CSP, 500 us")
+            form.addRow("Where it worked:", self.context)
+        self.listing = None
+        if fk is not None and fk.listing:
+            self.listing = QComboBox()
+            self.listing.addItem("Only these (a list such as the manual's)", "closed")
+            self.listing.addItem("These worked; there may be more", "open")
+            if kind in ("observed", "tried"):
+                self.listing.setCurrentIndex(1)
+            form.addRow("The list:", self.listing)
+        if fk is not None:
+            lay.addWidget(label("This is %s%s." % (devicedata.SORTS[fk.sort], {
+                devicedata.PROPERTY: ": it holds for every one of these devices",
+                devicedata.EXPERIENCE: ": a value that worked in a machine, not a rule for others",
+                devicedata.ADVICE: ""}.get(fk.sort, "")), "hint", wrap=True))
         lay.addLayout(form)
         ok = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         ok.button(QDialogButtonBox.Ok).setText("Remember")
@@ -101,23 +131,44 @@ class SourceDialog(QDialog):
         lay.addWidget(ok)
 
     def source(self):
-        return {"kind": self.kind.currentData(), "ref": self.ref.text().strip(),
-                "date": devicedata.today(), "revision": self.revision}
+        src = {"kind": self.kind.currentData(), "ref": self.ref.text().strip(),
+               "date": devicedata.today(), "revision": self.revision}
+        if self.context is not None:
+            src["context"] = self.context.text().strip()
+        if self.listing is not None:
+            src["list"] = self.listing.currentData()
+        return src
 
 
-def remember(win, parent, position, path, value, what, note=None, ask=True):
+# the typed value of a fact that is text the user gives (remember(note=...)), by kind
+NOTE_LABELS = {}
+
+
+def remember(win, parent, position, path, value, what, note=None, ask=True, kind=None):
     """Remember one fact of a slave's device type, asking where it comes from.
-    For a command, value None takes the note typed. Returns the file or None."""
+    With note (the text field's start): value None takes the text typed (a command,
+    what an error code means); a mapping value gets it as its note (a tuning object).
+    Returns the file or None."""
     d = device(win, position)
     if d is None:
         win.status("This slave has no vendor and product: nothing to remember it for")
         return None
     _, ident, name, rev = d
-    dlg = SourceDialog(parent, what, None if note is not None else devicedata.text(value), rev, note)
+    shown = None if note is not None and not isinstance(value, dict) else devicedata.text(value)
+    dlg = SourceDialog(parent, what, shown, rev, note, path=path, kind=kind,
+                       note_label=NOTE_LABELS.get(path[0]))
     if ask and dlg.exec_() != QDialog.Accepted:
         return None
-    if note is not None:
-        value = dlg.note.text().strip() or note or "a command"
+    if note is not None and isinstance(value, dict):
+        typed = dlg.note.text().strip() or note
+        value = dict(value, note=typed) if typed else value
+    elif note is not None:
+        value = dlg.note.text().strip() or note
+        if not value:
+            if path[0] != "commands":
+                win.status("Nothing kept: no text was given")
+                return None
+            value = "a command"
     try:
         path_ = devicedata.remember(ident, name, path, value, dlg.source())
     except devicedata.Error as e:
@@ -228,6 +279,8 @@ def page_html(name, ident, revision, esi_line, now, own, unknown=(), timing=None
         k = devicedata.kind(p)
         if other and not k.share:
             continue
+        if not other and p == ("notes",):
+            continue            # the dialog's own field above the page
         rows[k.section].append((p, k))
     out = ["<h3 style='margin-bottom:2px'>%s</h3>" % _html(name),
            "<p style='margin-top:0'>vendor 0x%08X, product 0x%08X%s<br>%s</p>" % (
@@ -247,23 +300,23 @@ def page_html(name, ident, revision, esi_line, now, own, unknown=(), timing=None
             if mine and not other:
                 links.append("<a href='forget:%s'>forget</a>" % _html(key))
             if other:
-                was = devicedata.get(now, p)
-                state = "same as in use" if was == v else ("new" if was is None else
-                                                          "in use now: %s" % devicedata.text(was))
+                state = devicedata.differs_text(p, devicedata.get(now, p), v)
                 mark = "%s; <i>%s</i>" % (_html(devicedata.source_text(srcs.get(key))
                                                 if srcs.get(key) else "no source given"), _html(state))
             else:
                 mark = _html(_mark(srcs.get(key), mine))
-            lines.append("<tr><td>%s</td><td><tt>%s</tt></td><td>%s</td><td>%s</td></tr>" % (
-                _html(k.label.format(*p)), _html(devicedata.text(v)), mark, " &middot; ".join(links)))
+            sort = "" if k.sort == devicedata.PROPERTY else \
+                " <span style='color:#6b7280'>(%s)</span>" % _html(devicedata.SORTS[k.sort])
+            lines.append("<tr><td>%s%s</td><td><tt>%s</tt></td><td>%s</td><td>%s</td></tr>" % (
+                _html(k.label.format(*p)), sort, _html(devicedata.text(v)), mark, " &middot; ".join(links)))
         if sec == "Timing" and timing and not other:
             lines.append("<tr><td>Measured SYNC0 periods</td><td><tt>%s</tt></td><td>%s</td><td>"
                          "<a href='card:sync'>Synchronisation card</a></td></tr>" % (_html(timing), "measured"))
         for usec, text, card in unknown if not other else ():
             if usec == sec:
-                lines.append("<tr><td colspan='3'><i style='color:#b45309'>%s</i></td><td>"
-                             "<a href='card:%s'>%s card</a></td></tr>" % (
-                                 _html(text), card, CARD_NAMES.get(card, card)))
+                lines.append("<tr><td colspan='3'><i style='color:#b45309'>%s</i></td><td>%s</td></tr>" % (
+                    _html(text), "<a href='card:%s'>%s card</a>" % (card, CARD_NAMES.get(card, card))
+                    if card else ""))
         if lines:
             out.append("<h4 style='margin-bottom:2px'>%s</h4><table cellspacing='0' cellpadding='3' "
                        "width='100%%'>%s</table>" % (_html(sec), "".join(lines)))
@@ -281,18 +334,62 @@ class DeviceDataDialog(QDialog):
         self.setWindowFlags(Qt.Window)
         self.win, self.position = win, position
         self.slave, self.ident, self.name, self.revision = device(win, position)
-        self.setWindowTitle("Device data - %s" % TITLE)
-        self.resize(980, 760)
+        self.setWindowTitle("Notes and device data: %s - %s" % (self.name, TITLE))
+        # no taller than the screen: the notes and the page scroll, the window is resized freely
+        screen = QApplication.primaryScreen()
+        height = screen.availableGeometry().height() - 80 if screen is not None else 760
+        self.resize(980, max(400, min(760, height)))
         self.files, self.rows, self.at, self.used, self.imports = [], [], 0, [], []
-        lay = QVBoxLayout(self)
+        # everything in a scroll area: a wrapped text's height never holds the window's
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        outer.addWidget(scroll)
+        body = QWidget()
+        scroll.setWidget(body)
+        lay = QVBoxLayout(body)
         lay.addWidget(label("<b>%s</b> &nbsp; vendor 0x%08X, product 0x%08X%s &nbsp; "
                             "<span style='color:#b45309'>prototype</span>" % (
                                 self.name, self.ident[0], self.ident[1],
                                 ", revision %s" % self.revision if self.revision else ""), wrap=True))
 
+        # the notes: the program's, then yours to write (what the manual says that matters);
+        # above the rest of what is known, the split between them dragged as wanted
+        split = self.split = QSplitter(Qt.Vertical)
+        split.setChildrenCollapsible(False)
+        top = QWidget()
+        lay_all, lay = lay, QVBoxLayout(top)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(label("<b>Notes on this device</b>: what is worth knowing beyond the "
+                            "standards and its own data. A sentence that names an object (0x2010) "
+                            "shows as its tooltip in the window.", wrap=True))
+        self.program_notes = QTextBrowser()
+        self.program_notes.setMinimumHeight(60)
+        lay.addWidget(self.program_notes, 2)
+        self.notes_edit = QPlainTextEdit()
+        self.notes_edit.setPlaceholderText(
+            "Your notes, such as: 0x2007:03-06 give IN3-IN6 their function (manual 2.2.7). "
+            "A blank line starts a new paragraph.")
+        self.notes_edit.setMinimumHeight(90)
+        lay.addWidget(self.notes_edit, 1)
         row = QHBoxLayout()
-        row.addWidget(label("<b>What is known about this device type</b>, grouped; each fact is changed "
-                            "on its card.", wrap=True), 1)
+        self.notes_save = QPushButton("Save your notes")
+        self.notes_save.setToolTip("Keep them in your own quirk file for this device type; empty: "
+                                   "no notes of yours")
+        self.notes_save.clicked.connect(self.save_notes)
+        row.addWidget(self.notes_save)
+        row.addStretch(1)
+        lay.addLayout(row)
+        split.addWidget(top)
+
+        rest = QWidget()
+        lay = QVBoxLayout(rest)
+        lay.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        row.addWidget(label("<b>The rest that is known about this device type</b>, grouped; each fact "
+                            "is changed on its card.", wrap=True), 1)
         self.unknown_box = QCheckBox("Show what is not known yet")
         try:
             self.unknown_box.setChecked(bool(settings.load().get(UNKNOWNS_SETTING, True)))
@@ -304,11 +401,17 @@ class DeviceDataDialog(QDialog):
         self.page = QTextBrowser()
         self.page.setOpenLinks(False)
         self.page.anchorClicked.connect(self.link)
-        lay.addWidget(self.page, 3)
+        self.page.setMinimumHeight(60)
+        lay.addWidget(self.page, 1)
+        split.addWidget(rest)
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 1)
+        lay = lay_all
+        lay.addWidget(split, 1)
         row = QHBoxLayout()
         self.share_button = QPushButton("Share yours...")
-        self.share_button.setToolTip("Post your facts for this device (not your pin names or scales) so that "
-                                     "others can use them; needs a GitHub account")
+        self.share_button.setToolTip("Post your notes and settings for this device (not your pin names or "
+                                     "scales) so that others can use them; needs a GitHub account")
         self.share_button.clicked.connect(self.share)
         row.addWidget(self.share_button)
         self.whole_button = QPushButton("Show the whole shared file")
@@ -358,7 +461,8 @@ class DeviceDataDialog(QDialog):
         lay.addWidget(self.step)
         row = QHBoxLayout()
         self.use_button = QPushButton("Use it")
-        self.use_button.setToolTip("Put this fact into your own quirk file, with where it came from")
+        self.use_button.setToolTip("Put this fact into your own quirk file, with where it came from "
+                                   "(shared notes go under yours, headed by where they came from)")
         self.use_button.clicked.connect(self.use)
         self.try_button = QPushButton("Try it")
         self.try_button.setToolTip("Write the setting into the drive's RAM now (the drive's own value is kept "
@@ -377,6 +481,7 @@ class DeviceDataDialog(QDialog):
         close.clicked.connect(self.accept)
         row.addWidget(close)
         lay.addLayout(row)
+        self.show_notes()
         self.show_facts()
         self.show_files()
 
@@ -392,6 +497,33 @@ class DeviceDataDialog(QDialog):
         return "ESI file: %s (%s)%s" % (dev.name, os.path.basename(dev.path),
                                         ", profile %d" % dev.profile if dev.profile else "")
 
+    def show_notes(self):
+        """The program's notes (read only) and yours in the field."""
+        found = [(p, t) for p, t in quirks.notes(self.ident)
+                 if os.path.abspath(p).startswith(os.path.abspath(quirks.SHIPPED))]
+        if found:
+            paras = [" ".join(x.split()) for _, t in found for x in re.split(r"\n\s*\n", t) if x.strip()]
+            self.program_notes.setHtml("<p><i>Came with the program:</i></p>" + "".join(
+                "<p>%s</p>" % html.escape(x) for x in paras))
+        else:
+            self.program_notes.setHtml("<p><i>None came with the program.</i></p>")
+        own = devicedata.read_raw(devicedata.own_path(self.ident)) or {}
+        self.notes_edit.setPlainText(str(own.get("notes") or ""))
+
+    def save_notes(self):
+        text = self.notes_edit.toPlainText().strip()
+        try:
+            path = devicedata.remember(self.ident, self.name, ("notes",), text or None, None)
+        except devicedata.Error as e:
+            QMessageBox.warning(self, TITLE, str(e))
+            return None
+        self.win.status("Your notes on %s: %s" % (self.name, "kept in %s" % path if text else "none"))
+        self.show_facts()
+        sp = getattr(self.win, "slave_page", None)
+        if sp is not None and sp.position is not None and hasattr(sp, "show_device_notes"):
+            sp.show_device_notes(self.win.session.slave(sp.position))
+        return path
+
     def show_facts(self):
         own = devicedata.read_raw(devicedata.own_path(self.ident)) or {}
         now = devicedata.current_raw(self.ident)
@@ -406,9 +538,9 @@ class DeviceDataDialog(QDialog):
                                     unknown, measured.describe(res), other))
         self.page.verticalScrollBar().setValue(bar)
         self.share_button.setToolTip(
-            "Post your facts for this device (not your pin names or scales) so that others can use "
-            "them; needs a GitHub account" if devicedata.facts(devicedata.strip(own)) else
-            "Nothing of yours to share yet: remember a fact first (press to see how)")
+            "Post your notes and settings for this device (not your pin names or scales) so that "
+            "others can use them; needs a GitHub account" if devicedata.facts(devicedata.strip(own))
+            else "Nothing of yours to share yet: write your notes first (press to see how)")
 
     def unknown_toggled(self, on):
         try:
@@ -581,10 +713,17 @@ class DeviceDataDialog(QDialog):
                 " Tell how it went with <b>Report...</b>." if self.used else ""))
             return
         src = devicedata.source_text(r["source"]) if r["source"] else "no source given"
+        why = {"conflict": "Both are said to hold for every one of these devices: one is wrong, or "
+                           "the firmware or revision differs. Look at both sources.",
+               "context": "From another machine: both can be right, each in its own. Its source "
+                          "says where it worked; try it if your machine is like that one.",
+               "new": "Nothing is in use for it now."}.get(r.get("differs"), "")
         self.step.setText(
-            "<b>%d of %d: %s</b><br>In use: <tt>%s</tt><br>Shared: <tt>%s</tt> &nbsp;(%s)" % (
-                self.at + 1, len(self.rows), r["label"], _html(devicedata.text(r["now"])),
-                _html(devicedata.text(r["shared"])), _html(src)))
+            "<b>%d of %d: %s</b> <span style='color:#6b7280'>(%s)</span><br>In use: <tt>%s</tt><br>"
+            "Shared: <tt>%s</tt> &nbsp;(%s)<br><i>%s</i>" % (
+                self.at + 1, len(self.rows), r["label"], _html(devicedata.SORTS.get(r.get("sort"), "")),
+                _html(devicedata.text(r["now"])), _html(devicedata.text(r["shared"])), _html(src),
+                _html(why)))
 
     def use(self):
         r = self.rows[self.at] if self.at < len(self.rows) else None
@@ -596,7 +735,10 @@ class DeviceDataDialog(QDialog):
             QMessageBox.warning(self, TITLE, str(e))
             return
         self.used.append(devicedata.key(r["path"]))
-        self.win.status("In your own quirk file now: %s" % r["label"])
+        self.win.status("In your own quirk file now: %s" % (
+            "the shared notes, under yours" if r["path"] == ("notes",) else r["label"]))
+        if r["path"] == ("notes",):
+            self.show_notes()
         self.show_facts()
         r["now"], r["same"] = r["shared"], True
         self.go(self.at + 1)

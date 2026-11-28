@@ -5,8 +5,8 @@ This is part 1 of the tuning idea (docs/ecatsetup.md "Measuring a drive's
 response"): it measures and changes nothing in the drive. It runs in the
 drive test (drivetest.DriveTest, prepared, in CSP) while the workbench
 (testmode.TestRun) runs, so every safety layer of the drive test holds:
-hold-to-enable, the heartbeat, the drive's travel, following-error and torque
-limits, and the limit3 in front of pos-cmd.
+hold-to-enable, the heartbeat, the drive's travel, the workbench's own
+following-error check, and the limit3 in front of pos-cmd.
 
 - The test's HAL file has a sampler channel per CSP drive (sampler_hal()),
   disabled until a measurement: LinuxCNC's pos-cmd and pos-fb, whether the
@@ -25,9 +25,8 @@ limits, and the limit3 in front of pos-cmd.
   too little velocity feedforward); K the part that follows the
   acceleration. Without 0x60F4 the drive's part is not split. diagnose()
   says what each part points at in the drive (KINDS). Also: overshoot and settling at each
-  stop, torque (servo drives), the margin to the drive's following-error
-  window (stepper drives lose steps there), and FERROR / MIN_FERROR for
-  LinuxCNC from the result.
+  stop, torque (servo drives), the margin to the workbench's following-error
+  stop, and FERROR / MIN_FERROR for LinuxCNC from the result.
 """
 
 import json
@@ -38,7 +37,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 
-from . import config, lcnc_env, quirks, testmode
+from . import config, lcnc_env, testmode
 
 HALSAMPLER = os.environ.get("ECAT_HALSAMPLER") or lcnc_env.program("halsampler")
 DEPTH = 16384           # samples in each sampler channel's FIFO
@@ -154,8 +153,6 @@ def measure_entries(slave, axis=0):
             except ValueError:
                 continue
             col = MEASURE_OBJECTS.get(index - off)
-            if index - off in quirks.measure_ignore(slave):
-                continue
             if col and sub == 0 and e.get("pin") and e.get("hal-type") in SAMPLER_LETTER:
                 out[col[0]] = (index, e)
     return out
@@ -448,6 +445,9 @@ class Measurement:
             text = ""
         data, lost = parse_samples(text, [c.key for c in self.cols])
         lim = {lim.name: [lim.value, lim.original] for lim in self.dt.limits}
+        # the following error: the workbench's own check (ferror-max), in counts
+        sc = float(self.dt.settings["scale"] or 1.0)
+        lim["following-error"] = [abs(self.dt.settings["following-error"] * sc), None]
         meta = {"drive": self.dt.name, "slave": self.dt.slave.get("name"),
                 "period-ns": self.run.period, "scale": self.dt.settings["scale"],
                 "spec": self.spec, "ended": self.ended, "limits": lim,
@@ -561,10 +561,13 @@ class Result:
     torque_const: dict = field(default_factory=dict)  # direction -> mean %
     torque_per_accel: float = None  # % per mm/s^2
     torque_limit: float = None  # % (the test's 0x6072)
-    window: dict = field(default_factory=dict)  # "test"/"drive" -> mm (following-error window)
+    window: dict = field(default_factory=dict)  # "test" -> mm (the workbench's stop limit)
     ferror: dict = field(default_factory=dict)  # suggestions for LinuxCNC
     findings: list = field(default_factory=list)  # [(kind, text)]: what to look at, most first
     notes: list = field(default_factory=list)
+    # objects whose value did not move while the drive did: {index: why}, offered as the
+    # device's measure: ignore (seen by the program)
+    constant: dict = field(default_factory=dict)
 
 
 def _diff(x, p):
@@ -731,8 +734,15 @@ def analyse(rec, ini=None):
         else:
             n += 1
     # torque (servo drives)
-    if "torque" in rec.data:
-        tq = [x / 10.0 for x in rec.data["torque"]]
+    tq = [x / 10.0 for x in rec.data["torque"]] if "torque" in rec.data else None
+    if tq and hi - lo > 2 and len(set(tq[lo:hi])) == 1 and res.vmax > 0:
+        # a drive whose torque never moves while it accelerates and stops: the value
+        # means nothing (the ECT60's 0x6077, an open loop stepper)
+        res.constant[0x6077] = ("it stayed at %g %% of rated torque through the whole move: the "
+                                "drive does not report its torque there" % tq[lo])
+        res.notes.append("0x6077 (torque) stayed at %g %% through the move: not used" % tq[lo])
+        tq = None
+    if tq:
         res.torque_peak = max(abs(tq[n]) for n in range(lo, hi))
         for sign in (1, -1):
             cs = [tq[n] for n in idx if sign * v[n] > res.vmax * 0.98 and abs(a[n]) < res.amax * 0.01]
@@ -765,12 +775,10 @@ def analyse(rec, ini=None):
                              "would be; raise Max torque or lower the acceleration"
                              % res.torque_limit)
     if "following-error" in limits:
-        value, original = limits["following-error"]
+        value = limits["following-error"][0]
         sc = float(meta.get("scale") or 1.0)
         if value is not None:
             res.window["test"] = abs(value / sc)
-        if original is not None:
-            res.window["drive"] = abs(original / sc)
     if rec.lost:
         res.notes.append("%d samples were lost (the program did not read them in time): the "
                          "times around the gap are off" % rec.lost)
@@ -904,7 +912,7 @@ def report(res, rec=None):
                        "together; 0x60F4 would tell them apart)" % (res.drive_lag * ms))
     if res.drive_peak is not None:
         out.append("The drive's own following error (0x60F4): peak %.4f mm" % res.drive_peak)
-    for name, text in (("test", "the test's window"), ("drive", "the drive's own window")):
+    for name, text in (("test", "the workbench's stop limit"),):
         if name in res.window and res.window[name]:
             peak = res.drive_peak if res.drive_peak is not None else res.peak
             out.append("  %.0f %% of %s (%.3f mm)%s" % (100 * peak / res.window[name], text,
@@ -1044,10 +1052,7 @@ def missing_objects(slave, dictionary, axis=0):
     have = measure_entries(slave, axis)
     off = axis * config.AXIS_OFFSET
     out = []
-    ignored = quirks.measure_ignore(slave)
     for index, (col, what) in sorted(MEASURE_OBJECTS.items()):
-        if index in ignored:
-            continue
         if col not in have and dictionary is not None and (index + off, 0) in dictionary.entries:
             out.append((index + off, col, what))
     return out

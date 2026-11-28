@@ -14,11 +14,16 @@ Safety, in layers:
   (testmode.WATCHDOG_MS); if this program hangs or dies, the servo thread
   shuts the drive down by itself.
 - Limits in the drive, where it has the objects: travel (0x607D) around
-  the position at the start, a tight following-error window (0x6065, or
-  the vendor's object), and the maximum torque (0x6072). The drive's own
-  values are read first and written back when the test ends; until then
-  they are also kept in a file (RESTORE_FILE), so that they can be put
-  back after a crash.
+  the position at the start. The drive's own values are read first and
+  written back when the test ends; until then they are also kept in a
+  file (RESTORE_FILE), so that they can be put back after a crash. Its
+  own following-error window and torque limit are not touched, as in
+  LinuxCNC: the test is a coarse check that the drive moves at all, and
+  homing by torque (which some drives limit with 0x6072) homes as it will
+  in LinuxCNC.
+- A following-error check of its own (CSP): the profile shuts the drive
+  down when |pos-cmd - pos-fb| exceeds ferror-max (fault-reason 13), in
+  the servo thread, like motion's FERROR in LinuxCNC.
 - Limits in HAL, in the servo thread: the limit3 in front of pos-cmd
   keeps velocity, acceleration and travel low, whatever the drive has
   (CSP). In PP and PV the drive plans the motion itself: this program
@@ -43,11 +48,12 @@ RESTORE_FILE = os.path.join(os.environ.get("XDG_STATE_HOME") or
 
 # Defaults, in machine units (mm) and seconds.
 DEFAULTS = {"scale": 1.0, "max-velocity": 5.0, "max-acceleration": 50.0, "travel": 20.0,
-            "following-error": 2.0, "max-torque": 30.0}
+            "following-error": 2.0}
 
+# where a drive keeps a limit the workbench writes (the CiA 402 object; a quirk file's
+# `limits:` for a drive that keeps it elsewhere): the velocity limit in PP and PV. The
+# travel (0x607D) is planned apart.
 STANDARD_LIMITS = {
-    "following-error": (0x6065, 0, "uint32"),
-    "max-torque": (0x6072, 0, "uint16"),
     "max-velocity": (0x607F, 0, "uint32"),
 }
 
@@ -117,7 +123,7 @@ def plan_limits(slave, has_object, scale, start_counts, settings, axis=0):
     has_object(index, subindex): whether the drive's dictionary has it;
     scale: counts per machine unit; start_counts: the drive's position;
     axis: the axis of a drive with several, whose CiA 402 objects are at
-    index + axis * 0x800 (vendor objects of quirks are not moved)."""
+    index + axis * 0x800."""
     off = axis * config.AXIS_OFFSET
     if off:
         # planned as axis 0, then moved to the axis's objects
@@ -132,12 +138,8 @@ def plan_limits(slave, has_object, scale, start_counts, settings, axis=0):
     limits, notes = [], []
     mode = mode_of(slave) or "csp"
     travel = int(round(abs(settings["travel"] * scale)))
-    # where the drive keeps a limit, if not in the CiA 402 object (quirk files)
-    quirks = q.limits(slave)
     if mode == "pv":
         notes.append("PV runs while a button is held: there is no travel limit")
-    elif isinstance(quirks.get("travel"), str) and mode == "csp":
-        notes.append("%s: travel is limited in HAL only" % quirks["travel"])
     elif has_object(0x607D, 1) and has_object(0x607D, 2):
         limits += [Limit("travel-min", 0x607D, 1, "int32", start_counts - travel,
                          "travel %+g mm from start (0x607D:01)" % -settings["travel"]),
@@ -147,7 +149,7 @@ def plan_limits(slave, has_object, scale, start_counts, settings, axis=0):
         notes.append("no software position limits (0x607D) in the drive: travel is limited "
                      "in %s only" % ("HAL" if mode == "csp" else "this program's targets"))
     if mode in ("pp", "pv"):
-        where = quirks.get("max-velocity") or STANDARD_LIMITS["max-velocity"]
+        where = STANDARD_LIMITS["max-velocity"]
         if has_object(where[0], where[1]):
             limits.append(Limit("max-velocity", where[0], where[1], where[2],
                                 int(round(abs(settings["max-velocity"] * scale))),
@@ -162,20 +164,9 @@ def plan_limits(slave, has_object, scale, start_counts, settings, axis=0):
         limits.append(Limit("profile-velocity", 0x6081, 0, "uint32",
                             int(round(abs(settings["max-velocity"] * scale))),
                             "profile velocity %g mm/s (0x6081)" % settings["max-velocity"]))
-    for name, value, text in (
-            ("following-error", int(round(abs(settings["following-error"] * scale))),
-             "following error %g mm" % settings["following-error"]),
-            ("max-torque", int(round(settings["max-torque"] * 10)),
-             "max torque %g %%" % settings["max-torque"])):
-        where = quirks.get(name) or STANDARD_LIMITS[name]
-        if has_object(where[0], where[1]):
-            limits.append(Limit(name, where[0], where[1], where[2], value,
-                                "%s (0x%04X:%02X)" % (text, where[0], where[1])))
-        else:
-            notes.append("no %s object in the drive: %s" % (
-                name.replace("-", " "),
-                "limited in HAL by the velocity and acceleration only" if name == "max-torque"
-                else "the drive keeps its own window"))
+    if mode == "csp":
+        notes.append("following error over %g mm stops the drive (the workbench's own check, "
+                     "in the servo thread, as LinuxCNC's FERROR)" % abs(settings["following-error"]))
     if mode == "csp":
         notes.append("velocity %g mm/s and acceleration %g mm/s2 are limited in HAL (limit3)"
                      % (settings["max-velocity"], settings["max-acceleration"]))
@@ -191,6 +182,19 @@ def pending_restores():
             return json.load(f)
     except (OSError, ValueError):
         return []
+
+
+def drop_unchanged():
+    """Entries a test wrote with the value the drive already had: nothing to put
+    back. Left out of the file; the rest are returned (what is still to write)."""
+    entries = pending_restores()
+    left = [e for e in entries if e.get("value") != e.get("original")]
+    if len(left) != len(entries):
+        if left:
+            _save_restores(left)
+        elif os.path.exists(RESTORE_FILE):
+            os.remove(RESTORE_FILE)
+    return left
 
 
 def _save_restores(entries):
@@ -321,6 +325,8 @@ class DriveTest:
         if self.homes:
             first["%s.home" % self.name] = "FALSE"
             first["%s.home-hold" % self.name] = "TRUE" if self.home_hold else "FALSE"
+        if self.mode == "csp":
+            first["%s.ferror-max" % self.name] = repr(float(abs(s["following-error"])))
         self.run.setp_many(first)
         counts = int(self.pin("drv-actual-position"))
         self.limits, self.notes = plan_limits(self.slave, self._has, s["scale"], counts, s,
@@ -550,6 +556,8 @@ class DriveTest:
         failed = []
         try:
             values = {"%s.enable" % self.name: "FALSE"}
+            if self.mode == "csp":
+                values["%s.ferror-max" % self.name] = "0"
             if self.limit3:
                 values["%s.maxv" % self.limit3] = "0"
             if self.mode == "pv":

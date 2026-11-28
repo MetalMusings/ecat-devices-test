@@ -559,7 +559,7 @@ class SettingHint:
     setting: dict = None        # as in the slave's settings; None for zero-at-start
     now: object = None          # the configuration's value of that object, or None
     what: str = ""              # where it comes from
-    zero_at_start: bool = False
+    zero_at_start: bool = False  # optional (not needed with ecat): not added by Add all
 
 
 _SIZES = {"SINT": 1, "USINT": 1, "INT": 2, "UINT": 2, "DINT": 4, "UDINT": 4, "LINT": 8,
@@ -593,7 +593,7 @@ def setting_hints(f, cfg, dictionaries=None):
     """[SettingHint] of the settings lcec wrote at every start (sdoConfig, and its
     modParams as the quirk files translate them) that the configuration does not
     have, or has with another value. dictionaries: {position: coe.Dictionary}."""
-    from . import importxml, quirks
+    from . import importxml, lcecmap, quirks
     if f.xml is None:
         return []
     out = []
@@ -611,23 +611,21 @@ def setting_hints(f, cfg, dictionaries=None):
                 have[config.parse_obj(st.get("object"))] = st
             except ValueError:
                 pass
-        replace = quirks.lcec_sdo((x.vendor_id, x.product_code))
         rows_ = []
         for index, sub, data in x.sdos:
             if sub == "complete":
                 continue
-            if (index, sub) in replace:
-                what, why = replace[(index, sub)]
-                if what == "cia402.zero-at-start" and s.get("profile") == "cia402" \
-                        and not (s.get("cia402") or {}).get("zero-at-start"):
+            got = quirks.lcec_replacement(x.type, index, sub)
+            if got and got[0] == quirks.ZERO_AT_START:
+                if s.get("profile") == "cia402" and not (s.get("cia402") or {}).get("zero-at-start"):
                     out.append(SettingHint(x.idx, s["name"], what="lcec's sdoConfig 0x%04X:%02X: "
-                                           "%s" % (index, sub, why), zero_at_start=True))
+                                           "%s" % (index, sub, got[1]), zero_at_start=True))
                 continue
-            if quirks.command(s, index):
+            if got:
                 continue
             rows_.append((importxml._setting(index, sub, data, coe), "lcec's sdoConfig"))
         if x.modparams:
-            params, _ = quirks.lcec_modparams(x.type, x.modparams)
+            params, _ = lcecmap.modparams(x.type, x.modparams)
             for index, sub, dtype, value, name in params:
                 st = {"object": config.obj(index, sub), "type": dtype, "value": value}
                 if coe is not None and (index, sub) in coe.entries:
@@ -639,9 +637,13 @@ def setting_hints(f, cfg, dictionaries=None):
             st = _typed(st, cur)
             if cur is not None and _value(cur) == _value(st):
                 continue
-            out.append(SettingHint(x.idx, s["name"], st, None if cur is None else _value(cur),
-                                   what))
+            out.append(SettingHint(x.idx, s["name"], st, None if cur is None else _value(cur), what))
     return out
+
+
+def for_add_all(hints):
+    """The hints Add all takes: not the optional zero-at-start."""
+    return [h for h in hints if not h.zero_at_start]
 
 
 def add_setting(cfg, hint):

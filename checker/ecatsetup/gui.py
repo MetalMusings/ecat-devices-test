@@ -34,7 +34,7 @@ from PyQt5.QtCore import QLocale, QPointF, QSize, QThread, QTimer, Qt, pyqtSigna
 from PyQt5.QtGui import (QBrush, QColor, QFont, QFontDatabase, QKeySequence, QPainter, QPalette, QPen,
                          QPolygonF)
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QAction, QActionGroup, QApplication, QCheckBox, QComboBox, QDialog,
+    QAbstractItemView, QAction, QActionGroup, QApplication, QBoxLayout, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox,
     QDoubleSpinBox, QFileDialog, QFormLayout, QInputDialog,
     QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
@@ -46,10 +46,11 @@ from PyQt5.QtWidgets import (
 from . import (config, dcinfo, helpdocs, diagnose, drivetest, esi, events, explain, fromlcec, guidance, halcheck, halpins, pdoedit, pdoreq,
                homing,
                integrate, lcnc_env, masterlog, masterstart, measured,
-               netif, pindocs, propose, quirks, response, settings, switches, symptoms, tasks, testmode, tool,
+               netif, pindocs, propose, quirks, response, sdowatch, settings, switches, symptoms, tasks, testmode, tool,
                tuning,
                update, wiring)
-from .session import Session, servo_period, _row_text as session_row_text
+from .session import Session, servo_period, _row_text as session_row_text, \
+    velocity_problems as session_velocity_problems
 
 TITLE = "EtherCAT Setup"
 RED, AMBER, GREEN, GREY = QColor("#b42318"), QColor("#9a5b00"), QColor("#1a7f37"), QColor("#6b7280")
@@ -132,6 +133,10 @@ QLabel[box="on"] {{ border: 1px solid {greentext}; background: {onbg}; color: {o
 QLabel[box="fault"] {{ border: 1px solid {redborder}; color: {redtext}; }}
 QLabel[box="fault-on"] {{ border: 1px solid {redtext}; background: {redbg}; color: {redtext};
               font-weight: 600; }}
+QLineEdit {{ border: 1px solid {boxborder}; border-radius: 4px; padding: 2px 4px; }}
+QLineEdit:focus {{ border: 1px solid {accent}; }}
+QLineEdit:disabled {{ color: {disabled}; }}
+QAbstractSpinBox QLineEdit, QComboBox QLineEdit, QAbstractItemView QLineEdit {{ border: none; padding: 0px; }}
 QPushButton {{ background: {surface}; border: 1px solid {btnborder}; border-radius: 6px; padding: 5px 12px; }}
 QPushButton:hover {{ background: {hover}; }}
 QPushButton:disabled {{ color: {disabled}; }}
@@ -426,6 +431,17 @@ class QuietCombo(QComboBox):
     def wheelEvent(self, ev):
         ev.ignore()
 
+    # keys that step through the choices with the list closed: they scroll the page
+    # instead (arrow up once paged through the homing methods, 2026-11-27); open the
+    # list (click, Space, Alt+Down, F4) to choose with them
+    STEP_KEYS = (Qt.Key_Up, Qt.Key_Down, Qt.Key_PageUp, Qt.Key_PageDown, Qt.Key_Home, Qt.Key_End)
+
+    def keyPressEvent(self, ev):
+        if ev.key() in self.STEP_KEYS and not ev.modifiers() & Qt.AltModifier and not self.isEditable():
+            ev.ignore()
+            return
+        super().keyPressEvent(ev)
+
 
 class CpuBox(QuietCombo):
     """A CPU, or none (-1), as a choice: value() and setValue() as a spin box.
@@ -611,11 +627,24 @@ def item(text, editable=False, tip=None, colour=None, font=None):
     return it
 
 
+def note_tip(slave, obj, tip=None):
+    """A tooltip with what the device's notes say of an object ("0x2010:00", or
+    (index, subindex)) after the tooltip it has; tip alone when they say nothing."""
+    try:
+        index, sub = config.parse_obj(obj) if isinstance(obj, str) else obj
+    except (ValueError, TypeError):
+        return tip
+    said = quirks.object_tip(slave, index, sub) if slave else ""
+    return "\n\n".join(x for x in (tip, said) if x) or None
+
+
 def scroll(widget):
+    """A page in a scroll area. Its content shrinks to the window's width as far as it can;
+    what cannot (a page wider than a small window) scrolls sideways rather than being cut."""
     sa = QScrollArea()
     sa.setWidgetResizable(True)
     sa.setFrameShape(QFrame.NoFrame)
-    sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
     widget.setObjectName("page")
     sa.setWidget(widget)
     return sa
@@ -1243,8 +1272,6 @@ class SettingPicker(QDialog):
                     f = it.font()
                     f.setBold(True)
                     it.setFont(f)
-                if cmd and cmd[0] == "error":
-                    it.setFlags(it.flags() & ~(Qt.ItemIsSelectable | Qt.ItemIsEnabled))
                 t.setItem(r, c, it)
         t.resizeColumnsToContents()
         t.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
@@ -1261,7 +1288,7 @@ class SettingPicker(QDialog):
         self.detail.setText("%s%s" % (guidance.describe(e), "\n" + cmd[1] if cmd else ""))
 
     def chosen(self):
-        """The selected entries, commands left out."""
+        """The selected entries (a command among them is the user's choice: its warning shows)."""
         rows = sorted({i.row() for i in self.table.selectedIndexes()})
         return [self.rows[r] for r in rows]
 
@@ -1313,6 +1340,13 @@ class SlaveView(QWidget):
         self.where = label("", "hint")
         row.addWidget(self.where)
         row.addStretch(1)
+        # the notes on the device type: read once, then out of the way (the card is shown
+        # while the button is down, for every slave, until it is pressed again)
+        self.notes_button = QPushButton("Notes")
+        self.notes_button.setCheckable(True)
+        self.notes_button.setToolTip("Show or hide the notes on this device type")
+        self.notes_button.toggled.connect(self.notes_toggled)
+        row.addWidget(self.notes_button)
         trouble = QPushButton("Diagnose")
         trouble.clicked.connect(lambda: win.show_tab(win.trouble_page))
         row.addWidget(trouble)
@@ -1343,13 +1377,74 @@ class SlaveView(QWidget):
         self.bus_ident = head.add(label("", "hint", wrap=True))
         lay.addWidget(head)
 
+        # what is worth knowing about the device type, as text (quirk files' notes: the
+        # program's and the user's); sentences naming an object show where it is shown too
+        self.device_notes = Card("Notes on this device")
+        self.device_notes_text = self.device_notes.add(label("", wrap=True))
+        self.device_notes_text.setTextFormat(Qt.RichText)
+        self.device_notes_text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        row = QHBoxLayout()
+        self.device_notes_hint = label(
+            "A sentence that names an object (0x2010) shows as its tooltip on the Settings and "
+            "Process data cards, in the workbench's watch list and on From lcec.", "hint", wrap=True)
+        row.addWidget(self.device_notes_hint, 1)
+        self.device_notes_edit = QPushButton("Your notes...")
+        self.device_notes_edit.setToolTip("Write your own notes on this device type (Device data)")
+        self.device_notes_edit.clicked.connect(lambda: self.device_data())
+        row.addWidget(self.device_notes_edit, 0, Qt.AlignTop)
+        hide = QPushButton("Hide")
+        hide.setToolTip("Hide the notes; the Notes button at the top shows them again")
+        hide.clicked.connect(lambda: self.notes_button.setChecked(False))
+        row.addWidget(hide, 0, Qt.AlignTop)
+        self.device_notes.add(row)
+        self.device_notes.hide()
+        lay.addWidget(self.device_notes)
+
+        # a drive's way to OP and its first move (bringup.py): what is known, missing, or
+        # shows only when tried, each row leading to the card where it is filled
+        self.bringup_card = Card("Bringing it up")
+        grow = QHBoxLayout()
+        grow.addWidget(label("Goal:"))
+        self.bringup_goal = QuietCombo()
+        from . import bringup as _bringup
+        for g in _bringup.GOALS:
+            self.bringup_goal.addItem(g, g)
+        self.bringup_goal.setToolTip("What to bring the drive to: first to OP and moving, then "
+                                     "homing by the drive and its switches")
+        self.bringup_goal.activated.connect(lambda _i: self.show_bringup())
+        grow.addWidget(self.bringup_goal)
+        self.bringup_summary = label("", "hint", wrap=True)
+        grow.addWidget(self.bringup_summary, 1)
+        self.bringup_card.add(grow)
+        self.bringup_rows = []
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(4)
+        for i in range(14):
+            mark = pill()
+            mark.setFixedWidth(26)
+            mark.setAlignment(Qt.AlignCenter)
+            what = label("")
+            what.setMinimumWidth(150)
+            text = label("", wrap=True)
+            go = QPushButton()
+            go.setFlat(True)
+            go.clicked.connect(lambda _=False, n=i: self.bringup_go(n))
+            grid.addWidget(mark, i, 0, Qt.AlignTop)
+            grid.addWidget(what, i, 1, Qt.AlignTop)
+            grid.addWidget(text, i, 2)
+            grid.addWidget(go, i, 3, Qt.AlignTop)
+            self.bringup_rows.append((mark, what, text, go))
+        grid.setColumnStretch(2, 1)
+        self.bringup_card.add(grid)
+        self.bringup_found = []
+        lay.addWidget(self.bringup_card)
+
         self.problems = Card("Problems", tone="red")
         self.problem_text = self.problems.add(label(wrap=True))
         lay.addWidget(self.problems)
 
-        # where the configuration comes from, and operation and sync
-        two = QHBoxLayout()
-        two.setSpacing(16)
+        # where the configuration comes from: last on the page (added at the end)
         self.source = Card("Where the configuration comes from")
         self.source_rows = []
         for _ in range(7):
@@ -1381,7 +1476,6 @@ class SlaveView(QWidget):
         esi_row.addStretch(1)
         self.source.add(esi_row)
         self.source.lay.addStretch(1)
-        two.addWidget(self.source, 1)
 
         op = self.op_card = Card("Operation and sync")
         self.cia402 = QWidget()
@@ -1397,17 +1491,19 @@ class SlaveView(QWidget):
         cform.addRow("Mode of operation", self.mode)
         # modes the drive may switch to while it runs (opmode-cmd), and homing by the
         # drive's own method; both are cia402.modes in the file
-        modes = QHBoxLayout()
+        # two by two: a mark such as "(own PDO mapping)" makes one row too wide for the page
+        modes = QGridLayout()
+        modes.setContentsMargins(0, 0, 0, 0)
         self.other_modes = {}
-        for m in ("csp", "csv", "pv", "pp"):
+        for i, m in enumerate(("csp", "csv", "pv", "pp")):
             cb = QCheckBox(m.upper())
             cb.setToolTip("Lets the drive switch between the mode above and %s while it runs, "
                           "with the pin opmode-cmd. The mode above is the one it starts in."
                           % m.upper())
             cb.toggled.connect(self.general_edited)
             self.other_modes[m] = cb
-            modes.addWidget(cb)
-        modes.addStretch(1)
+            modes.addWidget(cb, i // 2, i % 2)
+        modes.setColumnStretch(2, 1)
         cform.addRow("Can also switch to", modes)
         self.opmode_hint = label("", "hint", wrap=True)
         cform.addRow("", self.opmode_hint)
@@ -1459,7 +1555,8 @@ class SlaveView(QWidget):
         self.again = QPushButton("Start over from the bus...")
         self.again.setToolTip("Read the slave and replace its whole entry (process data, pins, DC, "
                               "settings, init-cmds) with a new proposal for the chosen profile and "
-                              "mode. The name is kept; asks first. To change only the PDOs, use the "
+                              "mode. The name and the pin names of objects still mapped are kept; asks "
+                              "first. To change only the PDOs, use the "
                               "PDO boxes on the Process data card.")
         self.again.clicked.connect(self.propose_again)
         over.addWidget(self.again)
@@ -1527,8 +1624,7 @@ class SlaveView(QWidget):
         self.dc_warn = op.add(label("", wrap=True))
         self.dc_warn.setObjectName("warnText")
         op.lay.addStretch(1)
-        two.addWidget(op, 1)
-        lay.addLayout(two)
+        lay.addWidget(op)
 
         # homing (CiA 402 hm)
         self.homing_card = Card("Homing by the drive",
@@ -1578,26 +1674,6 @@ class SlaveView(QWidget):
         # a method that needs switches: how a drive is told which input is which
         self.home_switch_text = label("", "hint", wrap=True)
         self.homing_card.add(self.home_switch_text)
-        # the drive's quirk file says how its inputs are set up: a row per switch
-        self.home_inputs = QWidget()
-        self.home_inputs_form = QFormLayout(self.home_inputs)
-        self.home_inputs_form.setContentsMargins(0, 0, 0, 0)
-        self.homing_card.add(self.home_inputs)
-        srow = QHBoxLayout()
-        self.home_switch_look = QPushButton("Look for the drive's input settings")
-        self.home_switch_look.setToolTip("Searches the drive's objects (its ESI file or what it "
-                                         "reports) for names that set up inputs: a guess, nothing "
-                                         "is written. Change them under Settings.")
-        # a toggle: pressed again, the list goes
-        self.home_switch_look.setCheckable(True)
-        self.home_switch_look.toggled.connect(self.input_settings_toggled)
-        srow.addWidget(self.home_switch_look)
-        srow.addStretch(1)
-        self.homing_card.add(srow)
-        self.home_switch_found = label("", "mono", wrap=True)
-        self.home_switch_found.setFont(mono())
-        self.home_switch_found.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.homing_card.add(self.home_switch_found)
         self.home_ini_title = QCheckBox("Show the lines for LinuxCNC (INI and HAL)")
         self.home_ini_title.setToolTip("The [JOINT_n] lines for a joint that homes through the drive, "
                                        "and the HAL lines: the index-enable net Apply writes, and the "
@@ -1769,6 +1845,11 @@ class SlaveView(QWidget):
         self.read_now_button = QPushButton("Read present values")
         self.read_now_button.setToolTip("Read each setting's object from the slave, to compare")
         self.read_now_button.clicked.connect(self.read_present_values)
+        self.hex_box = QCheckBox("Values in hex")
+        self.hex_box.setToolTip("Show the values (and what the slave has now) as 0x hex. You can "
+                                "type a value in either form: 255 or 0xFF")
+        self.hex_box.setChecked(self.win.hex_values)
+        self.hex_box.toggled.connect(self.win.set_hex_values)
         buttons.addWidget(add)
         buttons.addWidget(remove)
         buttons.addWidget(self.read_now_button)
@@ -1776,26 +1857,18 @@ class SlaveView(QWidget):
         self.init_button.setToolTip("Add the settings the device's ESI file writes at start (its InitCmds) "
                                     "and, for a drive whose 0x6060 is not in the process data, its mode")
         self.init_button.clicked.connect(self.add_device_needs)
+        # two rows, so that the card is not what makes the page wider than the window
+        buttons.addWidget(self.hex_box)
+        buttons.addStretch(1)
+        st.add(buttons)
+        buttons = QHBoxLayout()
         buttons.addWidget(self.init_button)
-        self.ferror_button = QPushButton("Suggest following-error window")
-        self.ferror_button.setToolTip(
-            "For a CiA 402 drive: add the drive's following-error window as a setting, "
-            "twice the joint's FERROR in the joint's counts, so that LinuxCNC's own "
-            "following error trips first and the drive is the second line of defence")
-        self.ferror_button.clicked.connect(self.suggest_following_error)
-        buttons.addWidget(self.ferror_button)
         self.remember_setting_button = QPushButton("Remember for the device type...")
         self.remember_setting_button.setToolTip(
             "Keep the chosen setting in your own quirk file for this device type, with where it "
             "comes from, so the next one gets it and you can share it (Device data...)")
         self.remember_setting_button.clicked.connect(self.remember_setting)
         buttons.addWidget(self.remember_setting_button)
-        self.hex_box = QCheckBox("Values in hex")
-        self.hex_box.setToolTip("Show the values (and what the slave has now) as 0x hex. You can "
-                                "type a value in either form: 255 or 0xFF")
-        self.hex_box.setChecked(self.win.hex_values)
-        self.hex_box.toggled.connect(self.win.set_hex_values)
-        buttons.addWidget(self.hex_box)
         buttons.addStretch(1)
         st.add(buttons)
         lay.addWidget(st)
@@ -1816,6 +1889,7 @@ class SlaveView(QWidget):
         self.notes = Card("Notes from the proposal")
         self.notes_text = self.notes.add(label(wrap=True))
         lay.addWidget(self.notes)
+        lay.addWidget(self.source)
         lay.addStretch(1)
 
     def device_data(self):
@@ -1896,9 +1970,7 @@ class SlaveView(QWidget):
         self.where.setText("" if s and b else "not read from the bus" if s else
                            "not in the file: add it with Update from bus")
         self.name.setEnabled(s is not None)
-        problems = win.messages_by_slave.get(pos, [])
-        self.problems.setVisible(bool(problems))
-        self.problem_text.setText("\n".join(problems))
+        self.show_problems()
 
         ident = (s or {}).get("identity") or {}
         info = b.info if b else {}
@@ -1978,6 +2050,7 @@ class SlaveView(QWidget):
         self.again.setEnabled(b is not None and not win.busy)
 
         self.show_dc(s)
+        self.show_device_notes(s)
         notes = list(p.notes) if p else []
         self.notes.setVisible(bool(notes))
         self.notes_text.setText("\n".join(notes))
@@ -1987,6 +2060,27 @@ class SlaveView(QWidget):
         self.show_homing(s)
         self.show_serial(s)
         self.show_eoe(s)
+
+    def notes_toggled(self, on):
+        self.device_notes.setVisible(on and not self.notes_button.isHidden())
+
+    def show_device_notes(self, s):
+        found = quirks.notes(s)
+        # the button with notes, and for a drive without (to start them); the card while it is down
+        self.notes_button.setVisible(bool(found) or (s or {}).get("profile") == "cia402")
+        self.notes_button.setText("Notes" if found else "Notes (none yet)")
+        self.notes_toggled(self.notes_button.isChecked())
+        if not found:
+            self.device_notes_text.setText("<i>No notes on this device yet.</i>")
+            return
+        parts = []
+        for path, text in found:
+            mine = not os.path.abspath(path).startswith(os.path.abspath(quirks.SHIPPED))
+            head = ("Yours (%s)" % html.escape(path)) if mine else "Came with the program"
+            paras = "".join("<p>%s</p>" % html.escape(" ".join(x.split()))
+                            for x in re.split(r"\n\s*\n", text) if x.strip())
+            parts.append("<p><i>%s</i></p>%s" % (head, paras) if len(found) > 1 or mine else paras)
+        self.device_notes_text.setText("".join(parts))
 
     # -- Ethernet over EtherCAT
 
@@ -2351,6 +2445,7 @@ class SlaveView(QWidget):
         self.home_method.addItem("Not set here (the drive's own 0x6098, or a setting of yours)", None)
         for m, ok in homing.choices(s, axis, read):
             text = "%d  %s" % (m.number, m.text)
+            # the drive's own list (0x60E3) is its description: a rule
             if ok is False:
                 text += "  (the drive does not support it)"
             self.home_method.addItem(text, m.number)
@@ -2360,13 +2455,14 @@ class SlaveView(QWidget):
         self.home_method.setCurrentIndex(max(i, 0))
         for key, box in self.home_fields.items():
             box.setValue(int((chosen or {}).get(key, self.HOME_DEFAULTS[key]) or 0))
-        self.home_again.setChecked(bool(chosen) and bool(chosen.get(
-            "enable-again", homing.enable_again(chosen["method"], s))))
+        self.home_again.setChecked(bool(chosen) and bool(chosen.get("enable-again")))
         self.home_again.setVisible(bool(chosen))
         self.show_home_way(s, chosen)
         self.loading = False
         self.home_support = (nums, where)
         self.show_homing_text(s, chosen, nums, where)
+        if self.bringup_goal.currentData() != self.bringup_goal.itemData(0):
+            self.show_bringup()
 
     def show_homing_text(self, s, chosen, nums, where):
         parts = []
@@ -2379,25 +2475,12 @@ class SlaveView(QWidget):
         else:
             used = []
         parts.append("Supported methods: %s." % (
-            "%s (from the %s)" % (", ".join(map(str, nums)), where) if nums
-            else "not known for this drive, every method of the standard is offered"))
+            "%s (from the %s)" % (", ".join(map(str, nums)), where)
+            if nums else "not known for this drive, every method of the standard is offered"))
         self.home_text.setText(" ".join(parts))
         need = switches.needed(s, self.home_axis_number())
-        known = switches.setup(s) is not None
-        self.home_switch_text.setText(
-            ("Switches: this method needs the %s. Set which input is which below; the Workbench's "
-             "Switches card tells whether the drive sees it." if known else
-             "Switches: this method needs the %s. " + switches.GUIDE)
-            % " and the ".join(switches.TEXT[k] for k in need) if need else "")
-        self.show_input_rows(s, need if known else [])
-        for w in (self.home_switch_text, self.home_switch_look):
-            w.setVisible(bool(need))
-        if not need or getattr(self, "home_switch_for", None) != self.position:
-            self.home_switch_found.setText("")
-            self.home_switch_look.blockSignals(True)
-            self.home_switch_look.setChecked(False)
-            self.home_switch_look.blockSignals(False)
-        self.home_switch_found.setVisible(bool(need) and bool(self.home_switch_found.text()))
+        self.home_switch_text.setText(switches.guide(need) if need else "")
+        self.home_switch_text.setVisible(bool(need))
         lines = homing.ini_help(self.win.session.cfg, s, self.home_axis_number())
         hal = homing.hal_help(self.win.session.cfg, s, self.home_axis_number(),
                               self.win.session.ini_path)
@@ -2429,131 +2512,6 @@ class SlaveView(QWidget):
             self.home_hform.labelForField(box).setText("%s%s (%s)" % (text[0].upper(), text[1:], where(i, sub)))
             self.home_hform.labelForField(box).setVisible(key in used)
             box.setVisible(key in used)
-
-    def show_input_rows(self, s, kinds):
-        """A row per switch the method needs: the input that is that switch,
-        and its polarity, as the drive will have them (the file's settings,
-        else the factory's); a change is written as settings (switches.assign)."""
-        form = self.home_inputs_form
-        while form.rowCount():
-            form.removeRow(0)
-        self.home_inputs.setVisible(bool(kinds))
-        setup = switches.setup(s) if kinds else None
-        read = self._drive_read() if kinds else None
-        for kind in kinds:
-            name, pol = switches.current(s, kind)
-            # what the drive has now can differ: a test wrote another choice that
-            # was not saved, and the drive keeps it until it is switched off
-            now = switches.current(s, kind, read) if read else (name, pol)
-            row = QHBoxLayout()
-            box = QuietCombo()
-            box.addItem("(no input)", None)
-            for n in setup["names"]:
-                box.addItem(n, n)
-            box.setCurrentIndex(max(box.findData(name), 0))
-            row.addWidget(box)
-            pbox = None
-            if setup.get("polarity"):
-                pbox = QuietCombo()
-                if pol is None:
-                    pbox.addItem("polarity not known", None)
-                for c in setup["polarity"]["choices"]:
-                    pbox.addItem(c, c)
-                pbox.setCurrentIndex(max(pbox.findData(pol), 0))
-                row.addWidget(pbox)
-            row.addStretch(1)
-
-            def changed(*_, k=kind, b=box, pb=pbox):
-                self.input_row_changed(k, b.currentData(), pb.currentData() if pb else None)
-            box.activated.connect(changed)
-            if pbox:
-                pbox.activated.connect(changed)
-            form.addRow(switches.TEXT[kind][0].upper() + switches.TEXT[kind][1:], row)
-            if now != (name, pol) and (now[0] is not None or name is not None):
-                warn = QHBoxLayout()
-                text = label("The drive has %s now (from a test, until it is switched off; or set "
-                             "by another tool), the configuration %s." % (
-                                 self._input_text(*now), self._input_text(name, pol)), "warnText", wrap=True)
-                warn.addWidget(text, 1)
-                fix = QPushButton("Write %s as settings" % (name or "no input"))
-                fix.setToolTip("So that the drive gets the configuration's choice at every start, "
-                               "whatever it has now")
-                fix.clicked.connect(lambda _c=False, k=kind, n=name, p=pol: self.input_row_changed(k, n, p))
-                warn.addWidget(fix)
-                form.addRow("", warn)
-
-    @staticmethod
-    def _input_text(name, pol):
-        return "%s%s" % (name or "no input", " (%s)" % pol if name and pol else "")
-
-    def _drive_read(self):
-        """read(index, sub, type) of the drive, when the bus was read; else None."""
-        if self.win.session.bus.get(self.position) is None:
-            return None
-
-        def read(index, sub, typ):
-            try:
-                return tool.upload(self.position, index, sub, {"UINT": "uint16", "UDINT": "uint32",
-                                                             "USINT": "uint8"}.get(typ, "uint16"))
-            except (tool.ToolError, ValueError):
-                return None
-        return read
-
-    def _homing_again(self):
-        s = self.win.session.slave(self.position)
-        if s is not None:
-            self.show_homing(s)
-
-    def input_row_changed(self, kind, name, choice):
-        s = self.win.session.slave(self.position)
-        if s is None:
-            return
-        read = self._drive_read()
-        # the rows are made again after this call, not while their box sends it;
-        # a bound method of this page: not called once the page is gone
-        try:
-            notes = switches.assign(s, kind, name, choice, read)
-        except switches.SetupError as e:
-            self.win.status("%s: %s" % (switches.TEXT[kind], e))
-            QTimer.singleShot(0, self._homing_again)
-            return
-        self.show_settings(s)
-        QTimer.singleShot(0, self._homing_again)
-        self.win.changed()
-        self.win.status("%s: %s%s" % (switches.TEXT[kind][0].upper() + switches.TEXT[kind][1:],
-                                      "on %s" % name if name else "no input",
-                                      ("; " + "; ".join(notes)) if notes else ""))
-
-    def input_settings_toggled(self, on):
-        if on:
-            self.look_for_input_settings()
-        else:
-            self.home_switch_found.setText("")
-            self.home_switch_found.setVisible(False)
-
-    def look_for_input_settings(self):
-        """The drive's settings that look like setting up its inputs, with their
-        values where the bus can be read."""
-        s = self.win.session.slave(self.position)
-        found = switches.input_settings(s, self.win.session.dictionary(self.position))
-        d = self.win.session.dictionary(self.position)
-        out = []
-        for index, sub, name in found:
-            value = None
-            e = d.entries.get((index, sub)) if d else None
-            if e is not None and self.win.session.bus.get(self.position) is not None:
-                try:
-                    value = tool.upload(self.position, index, sub, e.data_type)
-                except (tool.ToolError, ValueError):
-                    value = None
-            out.append("%s  %s%s" % (config.obj(index, sub), name,
-                                     "" if value is None else "  = %s" % value))
-        self.home_switch_for = self.position
-        self.home_switch_found.setText(
-            ("Found by name (a guess; change them under Settings, the drive's manual says which "
-             "values mean what):\n" + "\n".join(out)) if out else
-            "Nothing found by name: see the drive's manual under digital inputs.")
-        self.home_switch_found.setVisible(True)
 
     def home_ini_toggled(self, *_):
         shown = not self.home_ini_title.isHidden() and self.home_ini_title.isChecked()
@@ -2628,10 +2586,10 @@ class SlaveView(QWidget):
         number = self.home_method.currentData()
         before = homing.choice(s, axis)
         if number != (before or {}).get("method"):
-            # another method: whether the drive needs enabling again after it
-            # comes from its quirk file (the box can be changed after)
+            # another method: the box starts off (the drive's manual and notes say whether
+            # it needs enabling again after it)
             self.loading = True
-            self.home_again.setChecked(number is not None and homing.enable_again(number, s))
+            self.home_again.setChecked(False)
             self.loading = False
         self.home_again.setVisible(number is not None)
         chosen = None
@@ -3042,9 +3000,11 @@ class SlaveView(QWidget):
         cells = ["%s %s" % ("out" if direction == "outputs" else "in", pdo.get("pdo")),
                  e.get("object"), name, "%s %s" % (e.get("type", ""), e.get("bits")), use]
         for c, v in enumerate(cells):
+            tip = str(v) if v and c == 2 else None
+            if c in (1, 2):
+                tip = note_tip(s, e.get("object"), tip)
             self.pd.setItem(r, c, item(v, colour=GREY if v in ("profile", "gap") else None,
-                                       font=mono() if c in (0, 1) else None,
-                                       tip=str(v) if v and c == 2 else None))
+                                       font=mono() if c in (0, 1) else None, tip=tip))
         pin_text = e.get("pin", "")
         if use == "profile":
             ser = next((c.get("name") for c in s.get("serial") or []
@@ -3171,9 +3131,16 @@ class SlaveView(QWidget):
         missing = [session_row_text(r) for r in self.win.session.missing_init_cmds(self.position)] + [
             "%s %d ms" % ("SDO answer timeout" if k == "sdo" else "state timeout " + k, v)
             for k, v in sorted(self.win.session.missing_state_timeouts(self.position).items())]
+        d = self.win.session.dictionary(self.position)
+        if d is not None and d.objects and self.win.session.bus.get(self.position) is not None:
+            missing += ["0x%04X:%02X (%s, the drive's present value)" % (i, sub, "max velocity" if i & 0xFF == 0x7F
+                                                                         else "software position limit")
+                        for _, i, sub, _ in config.travel_limits_missing(s) +
+                        config.velocity_limits_missing(s, lambda i, sub_: i in d.objects)]
         self.init_button.setVisible(bool(missing))
-        self.init_button.setToolTip("Adds what the device's ESI file writes at start (init-cmds) and its "
-                                    "timeouts: %s" % ", ".join(missing) if missing else "")
+        self.init_button.setToolTip("Adds what the device's ESI file writes at start (init-cmds), its "
+                                    "timeouts and, for PP and PV, its limits: %s"
+                                    % ", ".join(missing) if missing else "")
 
     def show_settings(self, s):
         self.show_init_cmds(s)
@@ -3186,8 +3153,10 @@ class SlaveView(QWidget):
             value = show_value(st.get("value", ""), st.get("type"), self.win.hex_values)
             if "value" not in st and "data" in st:
                 value = "data %s" % st["data"]
+            tip = note_tip(s, st.get("object"))
             for c, v in enumerate((st.get("object"), st.get("name", ""), st.get("type", ""), value)):
-                self.st.setItem(r, c, item(v, editable=True, font=mono() if c == 0 else None))
+                self.st.setItem(r, c, item(v, editable=True, font=mono() if c == 0 else None,
+                                           tip=tip if c in (0, 1) else None))
             now = self.present.get((self.position, st.get("object")), "")
             try:
                 now = str(show_value(int(now, 0), st.get("type"), self.win.hex_values))
@@ -3196,7 +3165,6 @@ class SlaveView(QWidget):
             self.st.setItem(r, 4, item(now, font=mono(), colour=GREY))
         fit_columns(self.st, stretch=1)
         fit_table(self.st, minimum=1)
-        self.ferror_button.setVisible(s.get("profile") == "cia402")
         self.show_setting_problems(s)
         self.loading = False
 
@@ -3213,12 +3181,15 @@ class SlaveView(QWidget):
         for row, probs in found.items():
             level = "error" if any(lv == "error" for lv, _ in probs) else "warning"
             tip = "\n".join(t for _, t in probs)
+            obj = self.st.item(row, 0)
+            tip = note_tip(s, obj.text() if obj is not None else None, tip)
             for c in range(self.st.columnCount()):
                 it = self.st.item(row, c)
                 if it is not None:
                     it.setForeground(QBrush(RED if level == "error" else AMBER))
                     it.setToolTip(tip)
             lines.extend("%s: %s" % (s["settings"][row].get("object"), t) for _, t in probs)
+        lines += session_velocity_problems(s, self.win.session.dictionary(self.position))
         self.st_problems.setText("\n".join(lines))
         self.st_problems.setVisible(bool(lines))
 
@@ -3508,31 +3479,6 @@ class SlaveView(QWidget):
         self.st.editItem(self.st.item(self.st.rowCount() - 1, 0))
         self.win.changed()
 
-    def suggest_following_error(self):
-        """Add (or update) the drive's following-error window as a setting."""
-        s = self.win.session.slave(self.position)
-        if s is None:
-            return
-        got = integrate.following_error_suggestion(self.win.session.ini_path,
-                                                   self.win.session.cfg, s)
-        if "object" not in got:
-            self.win.status("No following-error window suggested: %s" % got["why"])
-            return
-        settings = s.setdefault("settings", [])
-        old = next((st for st in settings if st.get("object") == got["object"]), None)
-        if old is None:
-            old = {"object": got["object"]}
-            settings.append(old)
-        index, sub = config.parse_obj(got["object"])
-        d = self.win.session.dictionary(self.position)
-        name = d.name(index, sub)
-        if name:
-            old["name"] = name
-        old.update(type=got["type"], value=got["value"])
-        self.show_settings(s)
-        self.win.status("%s = %d (%s)" % (got["object"], got["value"], got["why"]))
-        self.win.changed()
-
     def choose_settings(self):
         """Add settings chosen from the slave's dictionary."""
         s = self.win.session.slave(self.position)
@@ -3561,8 +3507,6 @@ class SlaveView(QWidget):
         d = self.win.session.dictionary(self.position)
         present = self.win.session.bus.get(self.position) is not None
         for e in entries:
-            if guidance.command_reason(s, e.index, e) and guidance.command_reason(s, e.index, e)[0] == "error":
-                continue
             ctype = guidance.config_type(e) or "UDINT"
             value = None
             if from_slave and present and e.data_type != "string":
@@ -3609,6 +3553,56 @@ class SlaveView(QWidget):
             del s["settings"][r]
         self.show_settings(s)
         self.win.changed()
+
+    def show_problems(self):
+        """The check's messages for this slave and the card Bringing it up: again after
+        every edit (MainWindow.changed), so that what was put right goes away."""
+        problems = self.win.messages_by_slave.get(self.position, [])
+        self.problems.setVisible(bool(problems))
+        self.problem_text.setText("\n".join(problems))
+        self.show_bringup()
+
+    def show_bringup(self):
+        """The card Bringing it up (a CiA 402 drive only), from the file, the bus, the
+        quirk files and what the workbench saw in this session."""
+        from . import bringup
+        win, pos = self.win, self.position
+        s = win.session.slave(pos) if isinstance(pos, int) else None
+        b = win.session.bus.get(pos) if isinstance(pos, int) else None
+        found = []
+        if s is not None and s.get("profile") == "cia402":
+            mine = ("slave %s:" % pos, "slave %s " % pos)
+            problems = [("error", e) for e in config.check(win.session.cfg) if e.startswith(mine)]
+            problems += win.session.pdo_problems(pos)
+            period = win.session.period
+            if self.bringup_goal.currentData() == bringup.HOMING:
+                found = bringup.homing_rows(s, win.bringup_seen.get(pos), self.home_support)
+            else:
+                found = bringup.rows(s, b.proposal if b else None, problems, win.bringup_seen.get(pos),
+                                     period / 1000.0 if period else None, win.session.dictionary(pos))
+        self.bringup_found = found
+        self.bringup_card.setVisible(bool(found))
+        if not found:
+            return
+        self.bringup_summary.setText(bringup.summary(found))
+        from .devicedataview import CARD_NAMES
+        kinds = {bringup.OK: "green", bringup.MISSING: "amber", bringup.TRY: "grey", bringup.BAD: "red"}
+        for i, (mark, what, text, go) in enumerate(self.bringup_rows):
+            r = found[i] if i < len(found) else None
+            for w in (mark, what, text, go):
+                w.setVisible(r is not None)
+            if r is None:
+                continue
+            set_pill(mark, bringup.MARKS[r.state], kinds[r.state])
+            what.setText("<b>%s</b>" % r.what)
+            text.setText(r.text)
+            go.setVisible(bool(r.card))
+            go.setText("%s →" % CARD_NAMES.get(r.card, r.card or ""))
+
+    def bringup_go(self, n):
+        from . import devicedataview
+        if n < len(self.bringup_found) and self.bringup_found[n].card:
+            devicedataview.show_card(self.win, self.position, self.bringup_found[n].card)
 
     def pdo_set_chosen(self, _index):
         session = self.win.session
@@ -3870,7 +3864,7 @@ class LivePage(QWidget):
             except ValueError:
                 code = 0
             line = "<b>CiA 402:</b> %s &nbsp; status word %s%s" % (
-                state, sw, " &nbsp; error %s" % diagnose.error_text(code) if code else "")
+                state, sw, " &nbsp; error %s" % diagnose.error_text(code, s) if code else "")
         self.pins_drive.setText(line)
         self.pins_drive.setVisible(bool(line))
         self.pins_card.show()
@@ -4386,7 +4380,7 @@ class TroubleshootPage(QWidget):
         self.explain.setVisible(bool(self.explain.text()))
         lines = []
         if r.cia402 is not None:
-            _, lines = diagnose.cia402_findings(r.cia402)
+            _, lines = diagnose.cia402_findings(r.cia402, r.identity)
         if r.error_register:
             lines.append("Error register 0x1001: 0x%02X" % r.error_register)
         self.drive_title.setVisible(r.cia402 is not None)
@@ -4686,8 +4680,7 @@ class MoveCard(Card):
                 ("max-velocity", "Max velocity (mm/s)", 0.01, 100, 2),
                 ("max-acceleration", "Max acceleration (mm/s²)", 0.1, 5000, 1),
                 ("travel", "Travel from start (± mm)", 0.1, 500, 1),
-                ("following-error", "Following error (mm)", 0.01, 100, 2),
-                ("max-torque", "Max torque (%)", 1, 300, 0)]
+                ("following-error", "Stop at following error (mm)", 0.01, 100, 2)]
 
     def __init__(self, win):
         super().__init__("Move")
@@ -4709,6 +4702,12 @@ class MoveCard(Card):
             box.setRange(lo, hi)
             box.setDecimals(dec)
             box.setValue(drivetest.DEFAULTS[key])
+            if key == "following-error":
+                box.setToolTip("A coarse check that the drive follows at all (CSP): the drive is "
+                               "stopped when |pos-cmd - pos-fb| is larger, in the servo thread, as "
+                               "LinuxCNC's FERROR does. Nothing is written to the drive; its own "
+                               "window is left as it is. The exact FERROR comes from the Response "
+                               "card.")
             form.addRow(text, box)
             self.fields[key] = box
         self.prepare = QPushButton("Write limits to the drive")
@@ -4961,6 +4960,14 @@ class MoveCard(Card):
         one. follows: whether the drive followed its target afterwards (None:
         not checked)."""
         ok = result == "homed"
+        from . import bringup
+        pos = (getattr(dt, "slave", None) or {}).get("position")
+        if isinstance(pos, int) and hasattr(self.win, "bringup_seen"):
+            seen = self.win.bringup_seen.setdefault(pos, bringup.Seen())
+            seen.homed = "homed" if ok else "error"
+            seen.follows_after = follows if ok else None
+            if self.win.slave_page.position == pos:
+                self.win.slave_page.show_bringup()
         if ok and follows is False:
             if self.test() is dt:
                 self.home_state("home-failed", "⚠ Homed, but the drive did not follow")
@@ -5111,107 +5118,71 @@ class RecordingPlot(QWidget):
         p.end()
 
 
-class ClickBox(QLabel):
-    """A state box (QLabel[box]) that can be clicked."""
-    clicked = pyqtSignal()
-
-    def __init__(self, text):
-        super().__init__(text)
-        self.setCursor(Qt.PointingHandCursor)
-
-    def mousePressEvent(self, ev):
-        if ev.button() == Qt.LeftButton:
-            self.clicked.emit()
-        super().mousePressEvent(ev)
-
-
 class SwitchCard(Card):
-    """A drive's home and limit switches as it sees them (0x60FD), live during
-    the I/O test, and a test: released, then pressed, and what that says
-    (switches.verdict). Nothing moves: the drive is not enabled for it."""
-
-    RELEASED_S = 1.0    # watched released first: bits that change on their own are left out
-    STABLE_S = 0.3      # a change must hold this long
-    WAIT_S = 15.0       # for the press
+    """A drive's home and limit switches as it sees them: the three bits of 0x60FD
+    the standard gives them, live during the workbench. Nothing moves. Which input
+    is which, and its polarity, is the maker's own: set under Settings, watched as
+    pins or on the SDO card."""
 
     def __init__(self, win):
         super().__init__("Switches", "The drive's home and limit switches as it sees them "
-                         "(0x60FD), live. Nothing moves.")
+                         "(0x60FD bits 0 to 2, as the standard has them), live. Nothing moves.")
         self.win = win
         self.slave = None
-        self.test = None
-        # a box per switch and per input: grey when off, green when on, live; a
-        # switch's box starts its test when clicked
         lamps = QHBoxLayout()
         self.lamps = {}
-        for kind, _bit, text in switches.FUNCTIONS:
-            box = ClickBox(text[0].upper() + text[1:])
+        for kind, bit, text in switches.FUNCTIONS:
+            box = QLabel(text[0].upper() + text[1:])
             box.setProperty("box", "off")
             box.setAlignment(Qt.AlignCenter)
-            box.setToolTip("Click to test the %s: leave it released, then press it" % text)
-            box.clicked.connect(lambda k=kind: self.start(k))
+            box.setToolTip("0x60FD bit %d: lit while the drive sees the %s" % (bit, text))
             lamps.addWidget(box)
             self.lamps[kind] = box
         lamps.addStretch(1)
         self.add(lamps)
-        self.input_row = QHBoxLayout()
-        self.input_boxes = {}
-        self.input_row.addStretch(1)
-        self.add(self.input_row)
-        self.inputs = label("", "hint", wrap=True)
-        self.add(self.inputs)
-        self.step = label("", None, wrap=True)
-        self.add(self.step)
-        self.result = label("", None, wrap=True)
-        self.add(self.result)
+        self.hint = label("", "hint", wrap=True)
+        self.add(self.hint)
         self.missing = label("", "hint", wrap=True)
         self.add(self.missing)
-        self.name_row = QHBoxLayout()
-        self.name_button = QPushButton("Name this input...")
-        self.name_button.setToolTip("Remember for the device type which input this 0x60FD bit is (as the "
-                                    "drive's manual or its connector names it)")
-        self.name_button.clicked.connect(self.name_input)
-        self.name_row.addWidget(self.name_button)
-        self.name_row.addStretch(1)
-        self.add(self.name_row)
-        self.name_button.hide()
-        self.found_bit = None
+        mrow = QHBoxLayout()
+        self.watch_button = QPushButton("Watch 0x60FD on the SDO card")
+        self.watch_button.setToolTip("Read the drive's digital inputs once a second by SDO, "
+                                     "without changing its process data")
+        self.watch_button.clicked.connect(self.watch_by_sdo)
+        mrow.addWidget(self.watch_button)
+        mrow.addStretch(1)
+        self.add(mrow)
 
-    def name_input(self, name=None):
-        """The physical input the last test reached, named for the device type."""
-        from . import devicedataview
-        if self.found_bit is None or self.slave is None:
-            return None
-        if name is None:
-            name, ok = QInputDialog.getText(self, TITLE, "Which input is 0x60FD bit %d (as the manual or "
-                                            "the connector names it, such as IN5 or DI3)?" % self.found_bit)
-            if not ok or not name.strip():
-                return None
-        return devicedataview.remember(self.win, self, self.slave.get("position"),
-                                       ("homing", "input-bits", name.strip()), self.found_bit,
-                                       "Input %s is 0x60FD bit" % name.strip())
+    def watch_by_sdo(self):
+        if self.slave is not None:
+            self.win.test_page.watch_sdo(self.slave.get("position"), 0x60FD, 0)
 
     def show_drive(self, slave):
-        if slave is not self.slave:
-            # another drive: its inputs have other names
-            for box in self.input_boxes.values():
-                self.input_row.removeWidget(box)
-                box.deleteLater()
-            self.input_boxes = {}
         self.slave = slave
-        pin = switches.input_pin(slave)
-        has = pin is not None
-        for w in ([self.inputs, self.step, self.result] + list(self.lamps.values())
-                  + list(self.input_boxes.values())):
-            w.setVisible(has)
+        src = switches.sources(slave)
+        has = bool(src)
+        self.hint.setVisible(has)
+        for kind, box in self.lamps.items():
+            box.setVisible(kind in src)
         self.missing.setVisible(not has)
-        self.missing.setText("" if has else
-                             "0x60FD (Digital inputs) is not in the drive's process data, or has no pin: "
-                             "add it on the drive's page (Process data) to see its switches here.")
-        self.need = switches.needed(slave) if slave else []
-        if self.test and self.test.get("slave") is not slave:
-            self.test = None
-            self.step.setText("")
+        self.watch_button.setVisible(not has)
+        if has:
+            text = ""
+        elif switches.entry(slave) is not None:
+            text = ("0x60FD (Digital inputs) is a bit field without pins for bits 0 to 2: name "
+                    "them on the drive's page (Process data), or watch it by SDO.")
+        else:
+            text = ("0x60FD (Digital inputs) is not in the drive's process data, or has no pin: "
+                    "add it on the drive's page (Process data), or watch it by SDO.")
+        self.missing.setText(text)
+        need = switches.needed(slave) if slave else []
+        self.hint.setText(
+            "A box changes colour (green) while the drive sees that switch pressed: press the "
+            "home switch and the Home switch box lights up, let go and it turns grey again.%s "
+            "If it stays grey, the drive's settings decide which input is the home switch "
+            "(its manual, under digital inputs; set it under Settings)."
+            % (" The homing method chosen needs the %s." % " and the ".join(switches.TEXT[k] for k in need)
+               if need else ""))
 
     @staticmethod
     def _light(box, on):
@@ -5220,98 +5191,11 @@ class SwitchCard(Card):
             box.setProperty("box", want)
             restyle(box)
 
-    def show_inputs(self, value):
-        """A box per physical input: those the quirk file names, else bits 16
-        to 23; an input of another bit that is on gets its box too."""
-        names = switches.input_names(self.slave)
-        bits = sorted(set(names or range(16, 24)) | {b for b in range(16, 32) if value >> b & 1})
-        if list(self.input_boxes) != bits:
-            for box in self.input_boxes.values():
-                self.input_row.removeWidget(box)
-                box.deleteLater()
-            self.input_boxes = {}
-            for i, b in enumerate(bits):
-                box = QLabel(names.get(b, "bit %d" % b))
-                box.setProperty("box", "off")
-                box.setAlignment(Qt.AlignCenter)
-                box.setToolTip("0x60FD bit %d" % b)
-                self.input_row.insertWidget(i, box)
-                self.input_boxes[b] = box
-        for b, box in self.input_boxes.items():
-            self._light(box, value >> b & 1)
-        need = getattr(self, "need", [])
-        self.inputs.setText("Click a switch above to test it.%s%s" % (
-            " The homing method chosen needs the %s." % " and the ".join(switches.TEXT[k] for k in need)
-            if need else "", "" if names else " Which input each bit is: see the drive's manual."))
-
-    def start(self, kind):
-        # the time starts with the first reading (step_test)
-        self.test = {"kind": kind, "slave": self.slave, "phase": "released", "t": None,
-                     "base": None, "noisy": 0, "seen": None}
-        self.result.setText("")
-        self.step.setText("Leave the %s released..." % switches.TEXT[kind])
-
     def update_values(self, v):
         if self.slave is None:
             return
-        pin = switches.input_pin(self.slave)
-        raw = v(pin) if pin else None
-        try:
-            value = int(raw, 0) if raw is not None else None
-        except ValueError:
-            value = None
-        if value is None:
-            return
-        st = switches.state(value, self.slave)
-        for kind, box in self.lamps.items():
-            self._light(box, st[kind])
-        self.show_inputs(value)
-        if self.test:
-            self.step_test(value)
-
-    def step_test(self, value, now=None):
-        t = self.test
-        if t is None:
-            return
-        now = time.monotonic() if now is None else now
-        kind = t["kind"]
-        if t["t"] is None:
-            t["t"] = now
-        if t["phase"] == "released":
-            if t["base"] is None:
-                t["base"] = value
-            t["noisy"] |= value ^ t["base"]
-            if now - t["t"] >= self.RELEASED_S:
-                t.update(phase="pressed", t=now)
-                self.step.setText("Now press and hold the %s (up to %d s)..."
-                                  % (switches.TEXT[kind], self.WAIT_S))
-            return
-        keep = ~t["noisy"] & 0xFFFFFFFF
-        base, now_v = t["base"] & keep, value & keep
-        if now_v != base:
-            if t["seen"] != now_v:
-                t["seen"], t["since"] = now_v, now
-                return
-            if now - t["since"] < self.STABLE_S:
-                return
-            self.finish(switches.verdict(kind, base, now_v, self.slave), base ^ now_v)
-        elif now - t["t"] >= self.WAIT_S:
-            self.finish(switches.verdict(kind, base, base, self.slave))
-
-    def finish(self, found, changed=0):
-        level, text = found
-        # one physical input changed: it can be named for the device type
-        bits = [b for b in range(16, 32) if changed >> b & 1]
-        self.found_bit = bits[0] if len(bits) == 1 else None
-        self.name_button.setVisible(self.found_bit is not None)
-        if self.found_bit is not None:
-            self.name_button.setText("Name input bit %d (%s)..." % (
-                self.found_bit, switches.bit_name(self.found_bit, self.slave)))
-        self.test = None
-        self.step.setText("Done: you can release the switch.")
-        self.result.setText(text)
-        self.result.setStyleSheet("color: %s" % {"ok": GREEN, "warning": AMBER}.get(level, RED).name())
-        self.win.status(text)
+        for kind, on in switches.read(switches.sources(self.slave), v).items():
+            self._light(self.lamps[kind], on)
 
 
 class ResponseCard(Card):
@@ -5423,9 +5307,9 @@ class ResponseCard(Card):
         # the drive's settings that may explain the result (tuning.py)
         row = QHBoxLayout()
         self.look = QPushButton("Look for settings in the drive")
-        self.look.setToolTip("Reads the drive's settings its quirk file names and those whose names "
-                             "suggest a filter, a gain or feedforward; what the measurement points "
-                             "at comes first. Nothing is written.")
+        self.look.setToolTip("Reads the drive's settings whose names suggest a filter, a gain or "
+                             "feedforward; what the measurement points at comes first, and what "
+                             "the notes on the device say of one shows with it. Nothing is written.")
         self.look.clicked.connect(self.look_for_settings)
         row.addWidget(self.look)
         row.addStretch(1)
@@ -6342,6 +6226,14 @@ class TestPage(QWidget):
             tile.lay.setContentsMargins(12, 10, 12, 10)
             tile.add(label(text, "hint"))
             v = tile.add(label("–", "value"))
+            if pin == "error-code":
+                # the code large, its meaning small and wrapped (a long text would
+                # widen the page)
+                self.error_meaning = tile.add(label("", "hint", wrap=True))
+                self.error_meaning.hide()
+            if pin == "fault-reason":
+                self.reason_meaning = tile.add(label("", "hint", wrap=True))
+                self.reason_meaning.hide()
             grid.addWidget(tile, i // 2, i % 2)
             self.live[pin] = (tile, v)
         live.add(grid)
@@ -6422,6 +6314,10 @@ class TestPage(QWidget):
         read = QPushButton("Read")
         read.clicked.connect(self.sdo_read)
         form.addWidget(read)
+        watch = QPushButton("Watch")
+        watch.setToolTip("Read this object again about once a second, in a list below")
+        watch.clicked.connect(lambda _checked=False: self.watch_typed())
+        form.addWidget(watch)
         self.sdo_value = QLineEdit()
         self.sdo_value.setPlaceholderText("value")
         form.addWidget(self.sdo_value, 1)
@@ -6441,6 +6337,24 @@ class TestPage(QWidget):
         form.addWidget(self.hex_box)
         sdo.add(form)
         self.sdo_name = sdo.add(label("", "hint"))
+        # watched objects, read again about once a second
+        self.watch = sdowatch.Watch()
+        self.watch_worker = None
+        self.watch_hint = sdo.add(label(
+            "Watch reads the object again about once a second, from whatever master runs "
+            "(nothing is written): for what the process data does not carry, such as the "
+            "drive's physical inputs. A value that changed is marked for a moment.", "hint", wrap=True))
+        self.watch_table = QTableWidget(0, 6)
+        self.watch_table.setHorizontalHeaderLabels(["Slave", "Object", "Name", "Value", "Bits on", ""])
+        self.watch_table.verticalHeader().hide()
+        self.watch_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.watch_table.setSelectionMode(QTableWidget.NoSelection)
+        self.watch_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.watch_table.hide()
+        sdo.add(self.watch_table)
+        self.watch_timer = QTimer(self)
+        self.watch_timer.setInterval(1000)
+        self.watch_timer.timeout.connect(self.watch_round)
         lay.addWidget(sdo)
         lay.addStretch(1)
 
@@ -6453,10 +6367,11 @@ class TestPage(QWidget):
             self.limits_banner.hide()
             return
         self.limits_banner.show()
+        written = " &nbsp; ".join(lim.text for lim in dt.limits)
         self.limits_text.setText(
-            "<b>Safety limits written to the drive</b> &nbsp; " +
-            " &nbsp; ".join(lim.text for lim in dt.limits) +
-            "<br>heartbeat %d ms: the drive is disabled if this program stops answering. %s"
+            "<b>Safety limits</b> &nbsp; " +
+            ("written to the drive: %s<br>" % written if written else "nothing written to the drive<br>") +
+            "heartbeat %d ms: the drive is disabled if this program stops answering. %s"
             % (testmode.WATCHDOG_MS, " ".join(n[:1].upper() + n[1:] + "." for n in dt.notes)))
 
     def _pin_sources(self):
@@ -6517,6 +6432,8 @@ class TestPage(QWidget):
         win, run = self.win, self.win.test
         self.fill_slaves()
         running = run is not None and run.running
+        if not running:
+            self.last_stops = {}    # a new test starts without the old one's stops
         self.banner.setVisible(running)
         self.start_card.setVisible(not running)
         # while watching, LinuxCNC's master owns the bus: nothing is read or written from here
@@ -6604,6 +6521,8 @@ class TestPage(QWidget):
                 st = int(v("cia-state") or "-1")
             except ValueError:
                 st = -1
+            if not run.watching:
+                self.saw_for_bringup(run, self.position, op, st, v, self.move.test())
             for i, box in enumerate(self.chain):
                 want = "on" if i == st else "off"
                 if box.property("box") != want:
@@ -6618,10 +6537,9 @@ class TestPage(QWidget):
                 tile.setVisible(val is not None)
                 if val is not None:
                     if pin == "error-code":
-                        try:
-                            val = diagnose.error_text(int(val, 0))
-                        except ValueError:
-                            pass
+                        val = self.show_error_code(self.fault_code(self.position, v))
+                    elif pin == "fault-reason":
+                        self.show_fault_reason(val)
                     lab.setText(val)
             try:
                 sw = int(v("statusword") or "0", 0)
@@ -6638,6 +6556,101 @@ class TestPage(QWidget):
         else:
             self.outputs.update_values(pins)
             self.inputs.update_values(pins)
+
+    def show_error_code(self, code):
+        """The error code tile: the code, and under it, small, what it means. Gives the
+        value line's text."""
+        words = diagnose.error_text(code, self.win.session.slave(self.position))
+        val = "0x%04X" % code if code else words
+        meaning = words[len(val):].strip() if code else ""
+        self.error_meaning.setText(meaning)
+        self.error_meaning.setVisible(bool(meaning))
+        return val
+
+    def show_fault_reason(self, value):
+        """Under the profile's fault-reason number, what it means (events.FAULT_REASONS).
+        The reason goes back to 0 when enable drops (the jog button let go), so the last
+        one is kept below as "Last stop" until another one comes or the test ends."""
+        try:
+            reason = int(value) if value else 0
+        except ValueError:
+            reason = 0
+        last = self.__dict__.setdefault("last_stops", {})
+        if reason:
+            text = events.FAULT_REASONS.get(reason, "")
+            dt = self.move.test()
+            if reason == events.WHY_FOLLOWING_ERROR and dt is not None:
+                text = ("following error above %g mm, the Move card's Stop at following "
+                        "error: jog slower, or raise that value and Prepare again"
+                        % abs(dt.settings["following-error"]))
+            last[self.position] = (reason, text, time.strftime("%H:%M:%S"))
+        elif self.position in last:
+            was, words, when = last[self.position]
+            text = "Last stop %s: %d, %s" % (when, was, words)
+        else:
+            text = ""
+        self.reason_meaning.setText(text)
+        self.reason_meaning.setVisible(bool(text))
+
+    def fault_code(self, position, v):
+        """The drive's error code (0x603F): the pin when the PDOs have it, otherwise read
+        once by SDO when the drive reports a fault (the ECT60 does not map 0x603F), kept
+        until the fault bit goes."""
+        codes = self.__dict__.setdefault("fault_codes", {})
+        try:
+            code = int(v("error-code") or "0", 0)
+        except ValueError:
+            code = 0
+        if v("stat-fault") != "TRUE":
+            codes.pop(position, None)
+            return code
+        if code:
+            return code
+        if position not in codes:
+            codes[position] = tool.upload(position, 0x603F, 0, "uint16") or 0
+        return codes[position]
+
+    def saw_for_bringup(self, run, position, op, st, v, dt=None):
+        """Tell the slave page's card Bringing it up what the workbench sees of a drive.
+        v(pin) gives a pin's value without the slave's prefix; dt: its drive test."""
+        from . import bringup
+
+        def number(name):
+            try:
+                return int(v(name), 0)
+            except (TypeError, ValueError):
+                return None
+        moved = None
+        if dt is not None and dt.prepared and dt.start is not None:
+            try:
+                moved = float(v("pos-fb")) - dt.start
+            except (TypeError, ValueError):
+                moved = None
+        seen = self.win.bringup_seen.setdefault(position, bringup.Seen())
+        before = seen.key()
+        seen.saw(getattr(run, "log_path", None) or id(run), op, st, self.fault_code(position, v),
+                 number("drv-actual-position"), enable_asked=v("enable") == "TRUE", moved=moved)
+        if seen.key() != before and self.win.slave_page.position == position:
+            self.win.slave_page.show_bringup()
+
+    def saw_every_drive(self, run, every):
+        """What the workbench sees of every CiA 402 drive (not only the one shown), from
+        all pins: every = {pin name: value}."""
+        for s in (self.win.session.cfg or {}).get("slaves") or []:
+            if s.get("profile") != "cia402" or s.get("unused") or not s.get("name"):
+                continue
+            prefix = s["name"] + "."
+
+            def v(n, prefix=prefix):
+                return every.get(prefix + n)
+            if v("cia-state") is None:
+                continue
+            try:
+                st = int(v("cia-state"))
+            except ValueError:
+                st = -1
+            self.saw_for_bringup(run, s["position"], v("slave-state-op") == "TRUE", st, v,
+                                 self.win.drive_tests.get(s["name"]))
 
     # SDOs
 
@@ -6675,6 +6688,84 @@ class TestPage(QWidget):
         self.sdo_value.setText(text)
         self.win.status("0x%04X:%02X = %s" % (t[0], t[1], text))
 
+    # watched SDOs (sdowatch.py)
+
+    def watch_typed(self):
+        t = self._sdo_target()
+        pos = self.position
+        if t and isinstance(pos, int) and pos >= 0:
+            self.watch_sdo(pos, t[0], t[1], self.sdo_type.currentData())
+
+    def watch_sdo(self, position, index, sub, dtype=None):
+        """Add an object to the watched ones and show it at once."""
+        if not self.watch.add(position, index, sub, dtype,
+                              self.win.session.object_name(position, index, sub) or ""):
+            self.win.status("At most %d objects are watched: remove one first" % sdowatch.MAX)
+            return
+        self.show_watch()
+        self.watch_round()
+        if not self.watch_timer.isActive():
+            self.watch_timer.start()
+        self.win.status("Watching 0x%04X:%02X of slave %d" % (index, sub, position))
+
+    def unwatch(self, key):
+        self.watch.remove(key)
+        if not self.watch.entries:
+            self.watch_timer.stop()
+        self.show_watch()
+
+    def watch_round(self):
+        """One round of reads in a thread; none while the last is still out, or
+        while the page is not shown (no SDO traffic for nothing)."""
+        if not self.watch.entries:
+            self.watch_timer.stop()
+            return
+        if self.watch_worker is not None or not self.isVisible():
+            return
+        self.watch_worker = Worker(lambda _p: self.watch.read_all(), self)
+        self.watch_worker.done.connect(self.watch_read)
+        self.watch_worker.failed.connect(lambda _m: self.watch_read([]))
+        self.watch_worker.start()
+
+    def watch_read(self, results):
+        self.watch_worker = None
+        self.watch.take(results)
+        self.show_watch_values()
+
+    def show_watch(self):
+        """The watched rows (made again when one comes or goes)."""
+        t = self.watch_table
+        t.setRowCount(len(self.watch.entries))
+        for r, e in enumerate(self.watch.entries):
+            tip = note_tip(self.win.session.slave(e.position), (e.index, e.sub))
+            for c, text in enumerate([str(e.position), "0x%04X:%02X" % (e.index, e.sub), e.name]):
+                t.setItem(r, c, item(text, tip=tip if c in (1, 2) else None))
+            for c in (3, 4):
+                t.setItem(r, c, item("", font=mono()))
+            stop = QPushButton("Remove")
+            stop.clicked.connect(lambda _c=False, k=e.key: self.unwatch(k))
+            t.setCellWidget(r, 5, stop)
+        t.setVisible(bool(self.watch.entries))
+        t.setFixedHeight(t.horizontalHeader().height() + 4 + sum(t.rowHeight(r) for r in range(t.rowCount())))
+        self.show_watch_values()
+
+    def show_watch_values(self):
+        now = time.monotonic()
+        t = self.watch_table
+        for r, e in enumerate(self.watch.entries):
+            value, bits = t.item(r, 3), t.item(r, 4)
+            if value is None or bits is None:
+                continue
+            value.setText(sdowatch.shown(e, self.win.hex_values))
+            value.setToolTip(e.error or e.text)
+            bits.setText("" if e.error else sdowatch.bits_on(e.value))
+            fresh = now - e.changed < sdowatch.CHANGED_S
+            for item in (value, bits):
+                f = item.font()
+                f.setBold(fresh)
+                item.setFont(f)
+                item.setForeground(QBrush(RED if e.error else AMBER if fresh else self.palette().text().color()))
+
     def sdo_run_command(self):
         """Run a command object once: confirmed, and not while a drive is enabled."""
         t = self._sdo_target()
@@ -6683,22 +6774,13 @@ class TestPage(QWidget):
         if not t or s is None:
             return
         entry = self.win.session.dictionary(pos).entries.get(t)
-        known = quirks.command_run(s, *t) or {}
         reason = guidance.command_reason(s, t[0], entry)
-        if reason is None:
-            if QMessageBox.information(
-                    self, TITLE, "0x%04X:%02X is not known as a command. Use Write for an ordinary "
-                    "object.\n\nIs it a command (it does something when written, such as zero the "
-                    "position)? Then remember it as one for this device type: Yes." % t,
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
-                self.remember_command(t)
-            return
-        value = str(known["value"]) if known.get("value") is not None else \
-            self.sdo_value.text().strip()
+        said = quirks.object_tip(s, *t)
+        value = self.sdo_value.text().strip()
         if not value:
             self.win.status("Type the value the command takes")
             return
-        dtype = known.get("type") or self.sdo_type.currentData()
+        dtype = self.sdo_type.currentData()
         try:
             enabled = testmode.drives_enabled(self.win.session.cfg, tool.upload)
         except (tool.ToolError, OSError) as e:
@@ -6710,9 +6792,10 @@ class TestPage(QWidget):
                                 % (", ".join(enabled), "is" if len(enabled) == 1 else "are"))
             return
         if QMessageBox.question(
-                self, TITLE, "Run the command 0x%04X:%02X on slave %d, writing %s?\n\n%s\n%s\n\n"
+                self, TITLE, "Run the command 0x%04X:%02X on slave %d, writing %s?\n\n%s%s\n\n"
                 "It runs once, now; it is not written at start." % (
-                    t[0], t[1], pos, value, reason[1], known.get("confirm") or ""),
+                    t[0], t[1], pos, value, (reason[1] + "\n") if reason else "", said or
+                    "Check in the drive's manual what writing it does."),
                 QMessageBox.Yes | QMessageBox.Cancel) != QMessageBox.Yes:
             return
         try:
@@ -6721,17 +6804,6 @@ class TestPage(QWidget):
             QMessageBox.warning(self, TITLE, "The slave refused:\n%s" % e)
             return
         self.win.status("Ran command 0x%04X:%02X = %s on slave %d" % (t[0], t[1], value, pos))
-
-    def remember_command(self, t=None):
-        """An object of the chosen slave is a command: remembered for its device type."""
-        from . import devicedataview
-        t = t or self._sdo_target()
-        if not t:
-            return None
-        return devicedataview.remember(
-            self.win, self, self.position, ("commands", "0x%04X" % t[0]), None,
-            "0x%04X is a command, not a setting" % t[0],
-            note=self.win.session.object_name(self.position, *t) or "")
 
     def sdo_write(self):
         t = self._sdo_target()
@@ -6742,8 +6814,7 @@ class TestPage(QWidget):
             return
         why = testmode.sdo_write_refused(s, *t)
         if why:
-            QMessageBox.warning(self, TITLE, "Not written: %s%s" % (
-                why, "\n\nUse Run command for a command." if quirks.command(s, t[0]) else ""))
+            QMessageBox.warning(self, TITLE, "Not written: %s" % why)
             return
         if QMessageBox.question(
                 self, TITLE, "Write %s to 0x%04X:%02X of slave %d?\n\nThe slave keeps it until "
@@ -7029,7 +7100,8 @@ class HalPage(QWidget):
         self.lcec_card.add(self.lcec_settings)
         row = QHBoxLayout()
         self.lcec_add_all = QPushButton("Add all these settings")
-        self.lcec_add_all.clicked.connect(lambda: self.add_lcec_settings(self.lcec_hints))
+        self.lcec_add_all.clicked.connect(lambda: self.add_lcec_settings(
+            fromlcec.for_add_all(self.lcec_hints)))
         row.addWidget(self.lcec_add_all)
         row.addStretch(1)
         self.lcec_card.lay.addLayout(row)
@@ -7481,13 +7553,18 @@ class HalPage(QWidget):
         for i, h in enumerate(hints):
             st.setItem(i, 0, item(h.slave, font=mono()))
             if h.zero_at_start:
-                st.setItem(i, 1, item("cia402.zero-at-start", font=mono()))
-                st.setItem(i, 2, item(h.what, tip=h.what))
+                st.setItem(i, 1, item("cia402.zero-at-start", font=mono(), colour=GREY, tip=h.what))
+                st.setItem(i, 2, item("Start position (optional, not needed with ecat: not added "
+                                      "by Add all)", tip=h.what, colour=GREY))
                 st.setItem(i, 3, item("true"))
                 st.setItem(i, 4, item("false"))
             else:
-                st.setItem(i, 1, item(h.setting["object"], font=mono()))
-                st.setItem(i, 2, item(h.setting.get("name", ""), tip=h.what))
+                slave = next((x for x in cfg.get("slaves") or [] if x.get("position") == h.position),
+                             None)
+                st.setItem(i, 1, item(h.setting["object"], font=mono(),
+                                      tip=note_tip(slave, h.setting["object"])))
+                st.setItem(i, 2, item(h.setting.get("name", ""),
+                                      tip=note_tip(slave, h.setting["object"], h.what)))
                 v = h.setting.get("value", h.setting.get("data"))
                 ttype = h.setting.get("type")
                 st.setItem(i, 3, item(show_value(v, ttype, self.win.hex_values), font=mono(),
@@ -8645,7 +8722,7 @@ class TodoDialog(QDialog):
         row = QHBoxLayout()
         self.save_button = QPushButton("Save...")
         self.save_button.setObjectName("primary")
-        self.save_button.clicked.connect(self.save)
+        self.save_button.clicked.connect(lambda _checked=False: self.save())
         row.addWidget(self.save_button)
         copy = QPushButton("Copy")
         copy.clicked.connect(lambda: QApplication.clipboard().setText(self.text.toPlainText()))
@@ -8741,11 +8818,13 @@ class MainWindow(QMainWindow):
         self.reports = {}       # position -> diagnose.Report
         self.worker = None
         self.test = None        # testmode.TestRun while the workbench runs
+        self.bringup_seen = {}  # position -> bringup.Seen: what the workbench saw (this session)
         self.current = None     # the chosen slave's position, MASTER_ITEM, or None
         self.messages_by_slave = {}
         self.master_offer_off = False       # "Don't ask again this session"
         self.master_restart_asked = False   # a master that does not fit was offered a restart
         self.master_just_started = False    # a failed read after a start is not offered again
+        self.restore_offered = False        # left drive values offered once a master answers
         self.test_timer = QTimer(self)
         self.test_timer.setInterval(200)
         self.test_timer.timeout.connect(self.poll_test)
@@ -8975,6 +9054,7 @@ class MainWindow(QMainWindow):
             box.blockSignals(True)
             box.setChecked(on)
             box.blockSignals(False)
+        self.test_page.show_watch_values()
         s = self.session.slave(self.slave_page.position)
         if s is not None:
             self.slave_page.show_settings(s)
@@ -8983,6 +9063,8 @@ class MainWindow(QMainWindow):
         """The configuration was edited: check it, show it, mark the list."""
         self.check(quiet=True)
         self.refresh(keep_page=True)
+        if isinstance(self.current, int) and self.current != MASTER_ITEM:
+            self.slave_page.show_problems()
 
     def refresh(self, keep_page=False):
         s = self.session
@@ -9330,6 +9412,11 @@ class MainWindow(QMainWindow):
             self.status("Read %d slaves" % len(bus))
             self.check(extra=notes)
             QTimer.singleShot(0, self.offer_master_restart)
+            if not self.restore_offered:
+                # once a master answers: before that it could not write them back, and
+                # its question would stand in front of the offer to start one
+                self.restore_offered = True
+                QTimer.singleShot(0, self.offer_restore)
         self.run("Reading the bus...", lambda progress: self.session.read_bus(progress), done)
 
     def update_from_bus(self):
@@ -9371,7 +9458,8 @@ class MainWindow(QMainWindow):
     def propose_again(self, pos, mode, pdo_set):
         if self.session.slave(pos) is not None and QMessageBox.question(
                 self, TITLE, "Replace slave %d's process data, pins, DC and settings with a new "
-                "proposal from the bus? Its name is kept; other changes made to it are lost "
+                "proposal from the bus? Its name, and the pin names of objects it still maps, are "
+                "kept; other changes made to it are lost "
                 "(until you save, the file is not changed)." % pos,
                 QMessageBox.Yes | QMessageBox.Cancel) != QMessageBox.Yes:
             self.refresh(keep_page=True)     # the PDO assignment box back to the one in use
@@ -9728,9 +9816,11 @@ class MainWindow(QMainWindow):
                                         % (tuning.TRIALS_FILE, "\n".join(failed)))
                 else:
                     self.status("Written back: %s" % "; ".join(done))
-        pending = drivetest.pending_restores()
-        if not pending or testmode.test_holder():
+        if testmode.test_holder():
             # while another window runs a test, the values are its own
+            return
+        pending = drivetest.drop_unchanged()
+        if not pending:
             return
         text = "\n".join("slave %s (%s): 0x%04X:%02X back to %s" % (
             e.get("position"), e.get("slave"), e["index"], e["subindex"], e["original"])
@@ -9806,6 +9896,14 @@ class MainWindow(QMainWindow):
         except testmode.TestError:
             return
         self.service_pending()
+        # every drive's way to OP and its first move, for the card Bringing it up: once a second
+        self.bringup_polls = getattr(self, "bringup_polls", 0) + 1
+        if not run.watching and self.bringup_polls % 5 == 1:
+            try:
+                every = {n: p.value for n, p in run.pins("").items()}
+            except testmode.TestError:
+                every = {}
+            self.test_page.saw_every_drive(run, every)
 
         def get(n):
             return m["ecat.0." + n].value if "ecat.0." + n in m else "?"
@@ -10101,8 +10199,10 @@ def main(path=None, esi_paths=(), ini_path=None, mode="csp", read_bus=True):
     if ini_path and integrate.expanded_source(ini_path):
         QTimer.singleShot(300, lambda: win.set_ini(ini_path))
     if read_bus:
-        win.read_bus()
-    QTimer.singleShot(500, win.offer_restore)
+        win.read_bus()          # offers to put back left values once the bus is read
+    else:
+        win.restore_offered = True
+        QTimer.singleShot(500, win.offer_restore)
     from . import quirks
     quirks.load()
     if quirks.problems:

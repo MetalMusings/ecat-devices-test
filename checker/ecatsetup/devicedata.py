@@ -7,7 +7,7 @@ and chosen one fact at a time. No Qt here: the window (gui.DeviceDataDialog) and
 the repository's Action (devices-repo/tools) both use it.
 
 A *fact* is one thing a quirk file says, addressed by a path: ("commands",
-"0x2010"), ("settings", "0x2009:00"), ("homing", "input-bits", "IN5"). Facts
+"0x2010"), ("settings", "0x2009:00"), ("homing", "describe", "36"). Facts
 are the unit of layering (shipped, then the user's own), of sources, of
 comparing a shared file with what is in use, and of choosing.
 """
@@ -36,19 +36,21 @@ CATEGORY = "general"
 LICENCE = "CC0 1.0 (https://creativecommons.org/publicdomain/zero/1.0/)"
 
 # what a shared file may hold: the device's facts, never the machine's choices
-SHARE_KEYS = (quirks.KEYS | {"format", "sources"}) - {"pins"}
-SOURCE_KINDS = ("manual", "tried", "shared", "other")
+# pins: a machine's choice; hal: the program's own (quirks.SHIPPED_ONLY); lcec: read no more
+SHARE_KEYS = (quirks.KEYS | {"format", "sources"}) - {"pins"} - set(quirks.SHIPPED_ONLY)
+SOURCE_KINDS = ("manual", "tried", "observed", "shared", "other")
+# what else a source may say (docs/development.md "Device facts: properties, advice, ..."):
+# a list's kind (a manual's "only these" or tests' "these worked"), what the fact does to
+# the device's own word (the drive or its ESI file says nothing, or says otherwise), and
+# for experience the machine it comes from
+SOURCE_LISTS = ("closed", "open")
+SOURCE_RELATIONS = ("completes", "corrects")
+SOURCE_KEYS = ("kind", "ref", "date", "revision", "firmware", "by", "given", "list", "relation",
+               "context")
 RESULTS = ("worked", "partly", "did not work")
 MAX_FILE = 32 * 1024
 MAX_TEXT = 2000
-
-# HAL in a shared file: plain logic only (decided 2026-11-26)
-HAL_COMPONENTS = {"and2", "or2", "xor2", "not", "edge", "oneshot", "debounce", "timedelay",
-                  "mux2", "scale", "comp", "lowpass", "flipflop", "toggle", "sum2", "limit1"}
-_INSTANCE = re.compile(r"\{name\}-[A-Za-z0-9_-]+")
-_OWN_PIN = re.compile(r"(\{name\}-[A-Za-z0-9_-]+)\.[A-Za-z0-9_.-]+")
-_SLAVE = re.compile(r"\{(pin|signal):0x[0-9A-Fa-f]{4}(:[0-9A-Fa-f]{1,2})?\}")
-_VALUE = re.compile(r"(TRUE|FALSE|true|false|[-+]?(0x[0-9A-Fa-f]+|[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?))")
+MAX_NOTES = 16000          # the notes on a device: the file's main text
 
 
 class Error(ValueError):
@@ -73,6 +75,17 @@ def _obj_key(k):
 # quirk editor), and whether it may be shared. facts(), label(), check() and the
 # Device data page read it. "*" stands for a key (an object, a method, an input).
 
+# What sort of fact a kind is (agreed 2026-11-27): a PROPERTY holds for every unit of the
+# device (perhaps for a firmware) and is what is worth sharing first; two that disagree are
+# a conflict. ADVICE is a choice made from properties and a machine's situation (a recipe:
+# HAL lines). EXPERIENCE is a value that worked in one machine, marked
+# with its context; two that differ can both be right. MACHINE is a machine's own choice,
+# never shared.
+PROPERTY, ADVICE, EXPERIENCE, MACHINE = "property", "advice", "experience", "machine"
+SORTS = {PROPERTY: "a property of the device", ADVICE: "advice",
+         EXPERIENCE: "experience from a machine", MACHINE: "a machine's choice"}
+
+
 @dataclass(frozen=True)
 class Kind:
     path: tuple
@@ -81,27 +94,19 @@ class Kind:
     card: str = None        # devicedataview.CARDS
     share: bool = True
     value: str = ""         # what the value is, for the reference
+    sort: str = PROPERTY
+    listing: bool = False   # a list: its source says closed (only these) or open (these worked)
 
 
-SECTIONS = ("Commands and settings", "Homing", "Drive test", "Tuning", "Process data", "HAL and lcec")
+SECTIONS = ("Notes", "Settings", "Process data", "HAL")
 KINDS = (
-    Kind(("commands", "*"), "Commands and settings", "{1} is a command, not a setting", "sdo",
-         value="why (text), or note/value/type/confirm for Run command"),
-    Kind(("settings", "*"), "Commands and settings", "Setting {1}", "settings",
-         value="type, value, name: written at every start"),
-    Kind(("homing", "methods"), "Homing", "Homing methods", "homing", value="list of 0x6098 values"),
-    Kind(("homing", "describe", "*"), "Homing", "Method {2}: what it does", "homing"),
-    Kind(("homing", "extras", "*"), "Homing", "Method {2}: settings it needs", "homing"),
-    Kind(("homing", "enable-again"), "Homing", "Enabled again after methods", "homing"),
-    Kind(("homing", "input-bits", "*"), "Homing", "Input {2} is 0x60FD bit", "switches"),
-    Kind(("homing", "inputs"), "Homing", "How the inputs get their function and polarity", "switches"),
-    Kind(("limits", "*"), "Drive test", "Limit: {1}", "move"),
-    Kind(("tuning", "*"), "Tuning", "Tuning object {1}", "response"),
-    Kind(("measure", "ignore", "*"), "Tuning", "{2} is not recorded when measuring", "response"),
+    Kind(("notes",), "Notes", "Notes on the device", None, value="a text"),
+    Kind(("settings", "*"), "Settings", "Setting {1}", "settings",
+         value="type, value, name: written at every start", sort=EXPERIENCE),
     Kind(("pins", "*"), "Process data", "Pin for {1}", "process-data", share=False,
-         value="a machine's choice: never shared"),
-    Kind(("hal",), "HAL and lcec", "HAL lines", None),
-    Kind(("lcec",), "HAL and lcec", "Translation of lcec's settings", "from-lcec"),
+         value="a machine's choice: never shared", sort=MACHINE),
+    Kind(("hal",), "HAL", "HAL lines", None, share=False, sort=ADVICE,
+         value="the program's own: a user's file is read without them"),
 )
 
 
@@ -115,7 +120,7 @@ def _keys(raw, head):
         d = d.get(p) if isinstance(d, dict) else None
     if not isinstance(d, dict):
         return []
-    obj = head[0] in ("commands", "pins", "tuning", "measure")
+    obj = head[0] in ("commands", "pins", "tuning", "measure", "errors")
     return [_obj_key(k) if obj else str(k) for k in d]
 
 
@@ -223,10 +228,46 @@ def source_text(src):
     if not src:
         return "no source given"
     kind = src.get("kind", "other")
-    bits = {"manual": "the manual", "tried": "tried on a machine", "shared": "shared",
-            "other": ""}.get(kind, kind)
+    bits = {"manual": "the manual", "tried": "tried on a machine", "observed": "seen by the program",
+            "shared": "shared", "other": ""}.get(kind, kind)
     more = [str(src[k]) for k in ("ref", "date", "revision", "firmware", "by") if src.get(k)]
+    if src.get("context"):
+        more.append("on %s" % src["context"])
+    if src.get("list"):
+        more.append({"closed": "only these", "open": "these worked, there may be more"}.get(
+            src["list"], str(src["list"])))
+    if src.get("relation"):
+        more.append({"completes": "the drive and its ESI file say nothing",
+                     "corrects": "the drive or its ESI file says otherwise"}.get(
+            src["relation"], str(src["relation"])))
     return ", ".join([bits] + more if bits else more) or "no source given"
+
+
+def sort(path):
+    """The sort of a fact (PROPERTY, ADVICE, EXPERIENCE, MACHINE)."""
+    k = kind(path)
+    return k.sort if k else PROPERTY
+
+
+def differs(path, now, shared):
+    """How a shared fact stands to the one in use: "same", "new" (nothing in use),
+    "conflict" (two properties that disagree: one is wrong, or the firmware differs)
+    or "context" (advice or experience from another machine: both can be right)."""
+    if now == shared:
+        return "same"
+    if now is None:
+        return "new"
+    return "conflict" if sort(path) == PROPERTY else "context"
+
+
+DIFFERS = {"same": "the same as in use", "new": "new: nothing in use",
+           "conflict": "in use: {now}. Both are said to hold for every unit: one is wrong, "
+                       "or the firmware or revision differs",
+           "context": "in use: {now}. From another machine: both can be right, each in its own"}
+
+
+def differs_text(path, now, shared):
+    return DIFFERS[differs(path, now, shared)].format(now=text(now))
 
 
 def unknowns(slave, raw, measured_results):
@@ -235,17 +276,10 @@ def unknowns(slave, raw, measured_results):
     switched off)."""
     out = []
     raw = raw or {}
-    if (slave or {}).get("profile") == "cia402":
-        if not raw.get("commands"):
-            out.append(("Commands and settings", "No commands known. If an object does something when "
-                        "written (zero the position, store the parameters), remember it from Run command "
-                        "on the SDO card.", "sdo"))
-        if not (raw.get("homing") or {}).get("input-bits"):
-            out.append(("Homing", "Which input is which is not known: test a switch on the Switches card "
-                        "and name its input.", "switches"))
-        if not raw.get("tuning"):
-            out.append(("Tuning", "No tuning objects known: Look for settings in the drive on the Response "
-                        "card, and remember what helps.", "response"))
+    if (slave or {}).get("profile") == "cia402" and not raw.get("notes"):
+        out.append(("Notes", "No notes on this device yet: what its manual says that matters here "
+                    "(commands, inputs, homing, tuning objects, error codes) is worth writing down "
+                    "under Your notes above.", None))
     if (slave or {}).get("dc") and not measured_results:
         out.append(("Timing", "No SYNC0 period measured for this device: after a run, Remember this period "
                     "on the Live tab.", "sync"))
@@ -351,61 +385,10 @@ def strip(raw):
     return out
 
 
-def check_hal(hal):
-    """Problems of a quirk file's hal: block for sharing: only components of
-    plain logic, only setp and net, only the slave's own pins and the file's
-    own instances (never a machine signal)."""
-    out = []
-    if not isinstance(hal, dict):
-        return ["hal: not a mapping"]
-    inst = set()
-    for comp, names in (hal.get("load") or {}).items():
-        if comp not in HAL_COMPONENTS and not str(comp).startswith("conv_"):
-            out.append("hal: the component %s is not among those a shared file may load (%s, conv_*)"
-                       % (comp, ", ".join(sorted(HAL_COMPONENTS))))
-        for n in names or []:
-            if not _INSTANCE.fullmatch(str(n)):
-                out.append("hal: the instance %s must be named {name}-something" % n)
-            inst.add(str(n))
-
-    def own(tok):
-        m = _OWN_PIN.fullmatch(tok)
-        return bool(_SLAVE.fullmatch(tok) and tok.startswith("{pin:")) or bool(m and m.group(1) in inst)
-
-    for f in hal.get("addf") or []:
-        f = str(f)
-        if f.split(".")[0] not in inst:
-            out.append("hal: addf %s is not one of the file's own instances" % f)
-    for line in hal.get("lines") or []:
-        toks = str(line).split("#")[0].split()
-        if not toks:
-            continue
-        cmd = toks[0]
-        if cmd == "setp":
-            if len(toks) != 3 or not own(toks[1]) or not _VALUE.fullmatch(toks[2]):
-                out.append("hal: %r: setp takes one of the file's own pins (or the slave's) and a number"
-                           % line)
-        elif cmd == "net":
-            if len(toks) < 3:
-                out.append("hal: %r: net needs a signal and pins" % line)
-                continue
-            sig = toks[1]
-            if not (_INSTANCE.fullmatch(sig) or (_SLAVE.fullmatch(sig) and sig.startswith("{signal:"))):
-                out.append("hal: %r: the signal must be {name}-something or {signal:...}, never a "
-                           "machine signal" % line)
-            for t in toks[2:]:
-                if t in ("=>", "<=", "<=>"):
-                    continue
-                if not own(t):
-                    out.append("hal: %r: %s is neither the slave's pin nor one of the file's own" % (line, t))
-        else:
-            out.append("hal: %r: only setp and net lines may be shared (not %s)" % (line, cmd))
-    return out
-
-
 def _strings(x, where, out):
-    if isinstance(x, str) and len(x) > MAX_TEXT:
-        out.append("%s: a text longer than %d characters" % (where, MAX_TEXT))
+    most = MAX_NOTES if where == "file.notes" else MAX_TEXT
+    if isinstance(x, str) and len(x) > most:
+        out.append("%s: a text longer than %d characters" % (where, most))
     elif isinstance(x, dict):
         for k, v in x.items():
             _strings(k, where, out)
@@ -433,8 +416,10 @@ def check(raw):
         out.append("unknown keys: %s" % ", ".join(sorted(extra)))
     # a kind that is never shared is refused even when it is empty
     private = sorted({k.path[0] for k in KINDS if not k.share} & set(raw))
+    why = {"pins": "pin names and scales are a machine's choice and are not shared",
+           "hal": "HAL lines come only with the program and are not shared"}
     for k in private:
-        out.append("%s: pin names and scales are a machine's choice and are not shared" % k)
+        out.append("%s: %s" % (k, why.get(k, "not shared")))
     m = raw.get("match")
     if not isinstance(m, dict) or "vendor" not in m or "product" not in m:
         out.append("match: vendor and product are needed")
@@ -445,8 +430,6 @@ def check(raw):
     if size > MAX_FILE:
         out.append("the file is %d bytes, more than %d" % (size, MAX_FILE))
     _strings(raw, "file", out)
-    if raw.get("hal") is not None:
-        out += check_hal(raw["hal"])
     srcs = raw.get("sources")
     if srcs is not None:
         if not isinstance(srcs, dict):
@@ -458,6 +441,14 @@ def check(raw):
                     out.append("sources.%s: needs kind (%s)" % (k, ", ".join(SOURCE_KINDS)))
                 elif k not in have:
                     out.append("sources.%s: no such fact in the file" % k)
+                else:
+                    extra = sorted(set(v) - set(SOURCE_KEYS))
+                    if extra:
+                        out.append("sources.%s: unknown keys %s" % (k, ", ".join(extra)))
+                    if v.get("list") is not None and v["list"] not in SOURCE_LISTS:
+                        out.append("sources.%s: list is %s" % (k, " or ".join(SOURCE_LISTS)))
+                    if v.get("relation") is not None and v["relation"] not in SOURCE_RELATIONS:
+                        out.append("sources.%s: relation is %s" % (k, " or ".join(SOURCE_RELATIONS)))
     if not out:
         try:
             quirks.parse(copy.deepcopy({k: v for k, v in raw.items() if k not in ("format", "sources")}))
@@ -703,8 +694,8 @@ def shared_for(ident):
 
 def compare(ident, shared_raw):
     """A shared file's facts against what is in use, one by one:
-    [{"path", "label", "now", "shared", "same", "source"}]. Pins are not
-    offered (a machine's choice)."""
+    [{"path", "label", "now", "shared", "same", "differs", "sort", "source"}]
+    (differs: differs()). Pins are not offered (a machine's choice)."""
     now = current_raw(ident)
     srcs = (shared_raw or {}).get("sources") or {}
     out = []
@@ -713,7 +704,7 @@ def compare(ident, shared_raw):
             continue
         a, b = get(now, p), get(shared_raw, p)
         out.append({"path": p, "label": label(p), "now": a, "shared": b, "same": a == b,
-                    "source": srcs.get(key(p))})
+                    "differs": differs(p, a, b), "sort": sort(p), "source": srcs.get(key(p))})
     return out
 
 
@@ -726,4 +717,16 @@ def take(ident, name, entry, path):
     given = (raw.get("sources") or {}).get(key(path))
     if given:
         src["given"] = source_text(given)
-    return remember(ident, name, path, get(raw, path), src)
+    value = get(raw, path)
+    if tuple(path) == ("notes",):
+        value = add_notes(read_raw(own_path(ident)) or {}, value, src)
+    return remember(ident, name, path, value, src)
+
+
+def add_notes(own, text, src):
+    """Shared notes added under your own (not in their place), headed by where they
+    came from, so that you keep yours and can edit both."""
+    head = "From %s%s:" % (src.get("ref") or "elsewhere", " (%s)" % src["by"] if src.get("by") else "")
+    mine = str(own.get("notes") or "").rstrip()
+    return ("%s\n\n%s\n%s" % (mine, head, str(text).strip())) if mine else \
+        "%s\n%s" % (head, str(text).strip())
